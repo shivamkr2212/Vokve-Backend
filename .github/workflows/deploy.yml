@@ -27,5 +27,5 @@ jobs:
             git fetch origin main
             git reset --hard origin/main
             npm ci
-            NODE_OPTIONS="--max-old-space-size=1024" npm run build
+            NODE_OPTIONS="--max-old-space-size=2048" npm run build
             pm2 reload vokve-api-3003 --update-env
