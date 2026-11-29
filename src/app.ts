@@ -64,7 +64,6 @@ export function scrubUrl(url: string): string {
   return `${url.slice(0, mark)}?${params.toString()}`;
 }
 
-
 /**
  * Which browser pages may read the API's answers. The app is native and
  * the panel calls from its own server, so in production that is nobody
