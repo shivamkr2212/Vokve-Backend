@@ -16,9 +16,10 @@ import {
 } from '../../lib/storage.js';
 import { AuditLogModel, MediaAssetModel } from '../platform/models.js';
 import { ShopItemModel } from '../commerce/models.js';
+import { PopupModel } from '../content/popups.models.js';
 
-/** What a library image may belong to. The picker narrows on it. */
-export const MEDIA_KINDS = ['shop', 'food', 'plan'] as const;
+/** What a library image may belong to. The picker narrows on it. `promo` is an app-open pop-up's picture (RULES M14). */
+export const MEDIA_KINDS = ['shop', 'food', 'plan', 'promo'] as const;
 
 /**
  * What the panel is told when no bucket is wired.
@@ -185,6 +186,13 @@ export async function deleteMedia(actor: string, id: string): Promise<{ deleted:
     throw Errors.conflict(
       'MEDIA_IN_USE',
       `${used} product${used === 1 ? '' : 's'} still show this image. Take it off them first.`,
+    );
+  }
+  const popups = await PopupModel.countDocuments({ imageUrl: asset.url });
+  if (popups > 0) {
+    throw Errors.conflict(
+      'MEDIA_IN_USE',
+      `${popups} app-open pop-up${popups === 1 ? '' : 's'} still show this image. Change or delete ${popups === 1 ? 'it' : 'them'} first.`,
     );
   }
 

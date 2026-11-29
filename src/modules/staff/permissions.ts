@@ -82,6 +82,8 @@ export const PERMISSION_GROUPS = [
       { key: 'notifications.broadcast', label: 'broadcast to a segment' },
       { key: 'notifications.retract', label: 'retract a broadcast or delete a notification' },
       { key: 'notifications.automate', label: 'change automated messages and schedule messages' },
+      { key: 'popups.view', label: 'read app-open pop-ups and what they did' },
+      { key: 'popups.edit', label: 'create, schedule, switch or delete app-open pop-ups' },
     ],
   },
   {
@@ -304,6 +306,10 @@ export const ROUTE_PERMISSIONS: Record<string, RouteRule> = {
   'GET /admin/users/:userId/logins': 'members.view',
   'GET /admin/users/:userId/activity': 'members.view',
   'GET /admin/users/:userId/activity/summary': 'members.view',
+  // The trail across every member: it names members, so it is a member read.
+  'GET /admin/activity': 'members.view',
+  'GET /admin/activity/summary': 'members.view',
+  'GET /admin/activity/members': 'members.view',
   'GET /admin/users/:userId/permissions': 'members.view',
   'GET /admin/users/:userId/problems': 'members.view',
   'GET /admin/users/:userId/health': 'members.view',
@@ -356,7 +362,7 @@ export const ROUTE_PERMISSIONS: Record<string, RouteRule> = {
   'PUT /admin/shop/items/:itemId/stock': 'catalogue.edit',
   'DELETE /admin/shop/items/:itemId': 'catalogue.edit',
   'DELETE /admin/shop/items/:itemId/permanent': 'catalogue.delete',
-  'GET /admin/media': ['media.view', 'catalogue.edit', 'nutrition.edit'],
+  'GET /admin/media': ['media.view', 'catalogue.edit', 'nutrition.edit', 'popups.edit'],
   'POST /admin/media/sign': 'media.upload',
   'POST /admin/media': 'media.upload',
   'PUT /admin/media/:mediaId': 'media.upload',
@@ -398,9 +404,28 @@ export const ROUTE_PERMISSIONS: Record<string, RouteRule> = {
   'PUT /admin/automations/:key': 'notifications.automate',
   'DELETE /admin/automations/:key': 'notifications.automate',
   'POST /admin/automations/:key/preview': 'notifications.automate',
+  'GET /admin/campaigns': 'notifications.view',
+  'POST /admin/campaigns/audience': 'notifications.view',
+  'GET /admin/campaigns/:id': 'notifications.view',
+  'POST /admin/campaigns/:id/test': 'notifications.automate',
+  // Counts per area of the app, no names — read with the Activity trail it sits on.
+  'GET /admin/activity/areas': 'members.view',
   'POST /admin/campaigns': 'notifications.automate',
   'PUT /admin/campaigns/:id': 'notifications.automate',
   'DELETE /admin/campaigns/:id': 'notifications.automate',
+
+  // ─── App-open pop-ups (admin/popups.routes.ts, RULES M14) ────────────────
+  'GET /admin/popups': 'popups.view',
+  'PUT /admin/popups/settings': 'popups.edit',
+  'PUT /admin/popups/order': 'popups.edit',
+  'POST /admin/popups': 'popups.edit',
+  'GET /admin/popups/:id': 'popups.view',
+  'PUT /admin/popups/:id': 'popups.edit',
+  'PUT /admin/popups/:id/switch': 'popups.edit',
+  'POST /admin/popups/:id/duplicate': 'popups.edit',
+  'POST /admin/popups/:id/test': 'popups.edit',
+  'GET /admin/popups/:id/explain': 'popups.view',
+  'DELETE /admin/popups/:id': 'popups.edit',
 
   // ─── Fitness ─────────────────────────────────────────────────────────────
   'GET /admin/challenges': 'challenges.view',

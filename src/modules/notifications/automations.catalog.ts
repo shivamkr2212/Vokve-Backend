@@ -43,7 +43,12 @@ export const CATEGORY_ROUTE: Record<Exclude<MessageCategory, 'reward'>, { topic:
  * has to know each one, and an unknown link falls back to the topic's
  * screen. `product:<id>` is the one with an argument.
  */
-export const LINKS = ['home', 'steps', 'wallet', 'shop', 'wishlist', 'update'] as const;
+export const LINKS = [
+  'home', 'steps', 'wallet', 'shop', 'wishlist', 'update',
+  // Added with campaigns (RULES M13). A build from before them does not know
+  // these and opens the topic's screen instead; a banner opens its own screen.
+  'nutrition', 'hydration', 'challenges', 'orders',
+] as const;
 export const linkSchema = z
   .string()
   .trim()
@@ -311,7 +316,7 @@ export const AUTOMATIONS: Record<AutomationKey, AutomationDefinition> = {
 };
 
 /** The variables a scheduled message may use: the member, not the moment. */
-export const CAMPAIGN_VARIABLES = ['firstName', 'goal', 'coins'];
+export const CAMPAIGN_VARIABLES = ['firstName', 'goal', 'coins', 'coupon'];
 
 /**
  * Fills `{name}` from `vars`. Text in `[square brackets]` is left out when

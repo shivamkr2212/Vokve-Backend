@@ -74,6 +74,20 @@ const SUPPORT_TINTS: readonly string[] = supportTintSchema.options;
 const SUPPORT_CATEGORIES: readonly string[] = supportCategorySchema.options;
 
 function validate(config: AppConfig): void {
+  const popups = config.popups;
+  if (!['single', 'carousel', 'rotate'].includes(popups.mode)) {
+    throw new Error(`popups.mode (${String(popups.mode)}) must be single, carousel or rotate`);
+  }
+  const whole = (value: number, min: number, max: number, key: string) => {
+    if (!Number.isInteger(value) || value < min || value > max) {
+      throw new Error(`popups.${key} (${value}) must be a whole number from ${min} to ${max}`);
+    }
+  };
+  whole(popups.maxPerOpen, 1, 5, 'maxPerOpen');
+  whole(popups.autoAdvanceSeconds, 0, 30, 'autoAdvanceSeconds');
+  whole(popups.minMinutesBetween, 0, 7 * 24 * 60, 'minMinutesBetween');
+  whole(popups.resumeAfterMinutes, 0, 24 * 60, 'resumeAfterMinutes');
+  whole(popups.newMemberQuietHours, 0, 24 * 30, 'newMemberQuietHours');
   const automations = config.automations;
   if (!Number.isInteger(automations.maxPerDay) || automations.maxPerDay < 1 || automations.maxPerDay > 10) {
     throw new Error(`automations.maxPerDay (${automations.maxPerDay}) must be a whole number from 1 to 10`);

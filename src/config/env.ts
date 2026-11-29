@@ -181,6 +181,23 @@ const envSchema = z.object({
   MAIL_DAILY_LIMIT: unsetWhenBlank(z.coerce.number().int().positive()),
 
   /**
+   * The campaign email channel (RULES M13) — a separate sender on purpose.
+   * The SMTP above carries every sign-up and sign-in code; marketing mail
+   * from the same account would spend its daily limit and its reputation,
+   * and a provider that suspends it for bulk mail takes sign-in down too.
+   * Any SMTP: Brevo, Resend, Amazon SES, Postmark. Unset = campaigns send
+   * no email (push and banners still go).
+   */
+  MARKETING_SMTP_HOST: unsetWhenBlank(z.string().min(1)),
+  MARKETING_SMTP_PORT: z.coerce.number().int().positive().default(587),
+  MARKETING_SMTP_USER: unsetWhenBlank(z.string().min(1)),
+  MARKETING_SMTP_PASS: unsetWhenBlank(z.string().min(1)),
+  /** `VOKVE <offers@vokve.com>` — a domain the provider has verified. */
+  MARKETING_MAIL_FROM: unsetWhenBlank(z.string().min(3)),
+  /** The most campaign emails in one (UTC) day, whatever the campaigns ask for. */
+  MARKETING_MAIL_DAILY_LIMIT: z.coerce.number().int().positive().default(300),
+
+  /**
    * Where the alarms go (RULES P19, P20).
    *
    * Three channels, all optional, because an operator who gets none still

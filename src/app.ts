@@ -16,6 +16,7 @@ import { versionGate } from './middleware/version.js';
 import { maintenanceGate } from './middleware/maintenance.js';
 import { accountRouter, aboutRouter } from './modules/account/routes.js';
 import { adminAutomationsRouter } from './modules/admin/automations.routes.js';
+import { adminPopupsRouter } from './modules/admin/popups.routes.js';
 import { adminUsersRouter } from './modules/admin/routes.js';
 import { registerWishlistGoalAlerts } from './modules/commerce/wishlistGoals.service.js';
 import { adminSessionRouter } from './modules/admin/session.routes.js';
@@ -26,6 +27,8 @@ import { activityRouter } from './modules/activity/routes.js';
 import { challengesRouter } from './modules/challenges/routes.js';
 import { commerceRouter } from './modules/commerce/routes.js';
 import { contentRouter } from './modules/content/routes.js';
+import { unsubscribeFromEmail } from './modules/notifications/campaigns.service.js';
+import { unsubscribeSignatureValid } from './lib/marketingMail.js';
 import { devicesRouter } from './modules/devices/routes.js';
 import { hydrationRouter } from './modules/hydration/routes.js';
 import { leaderboardRouter } from './modules/leaderboard/routes.js';
@@ -198,6 +201,41 @@ app.get("/", (req, res) => {
     },
   );
 
+  // The unsubscribe link in every campaign email (RULES M13). Above the
+  // version gate and the maintenance wall: it is opened from a mail client,
+  // which sends none of the app's headers, and "stop emailing me" has to
+  // work on the day the app is down. GET only shows a button — mail
+  // scanners open every link in a message, and one of them must not be able
+  // to unsubscribe anybody — and POST (the button, and the one-click header
+  // Gmail sends) does it. The link is signed, so nobody can do it for
+  // somebody else.
+  app.all(
+    '/v1/email/unsubscribe',
+    express.urlencoded({ extended: false, limit: '4kb' }),
+    rateLimit({ name: 'email-unsubscribe-ip', max: 60, windowSeconds: 600, by: 'ip' }),
+    async (req, res) => {
+      const userId = String(req.query.u ?? '').slice(0, 80);
+      const token = String(req.query.t ?? '').slice(0, 80);
+      const page = (body: string, status = 200) =>
+        res
+          .status(status)
+          .type('html')
+          .send(
+            `<!doctype html><meta name="viewport" content="width=device-width"><title>VOKVE emails</title><body style="font-family:-apple-system,Segoe UI,Roboto,sans-serif;max-width:420px;margin:20vh auto;padding:0 24px;text-align:center;color:#111"><div style="font-weight:800;letter-spacing:2px;font-size:20px;margin-bottom:24px">VOKVE</div>${body}</body>`,
+          );
+      if (!userId || !unsubscribeSignatureValid(userId, token)) {
+        return page('<p>This unsubscribe link is not complete. Open it again from the email, or switch off Email Notifications in the app.</p>', 400);
+      }
+      if (req.method !== 'POST') {
+        return page(
+          `<p>Stop VOKVE emails about offers and updates?</p><form method="post"><button style="background:#ea580c;color:#fff;border:0;border-radius:999px;padding:12px 28px;font-weight:700;font-size:15px">Unsubscribe</button></form><p style="font-size:13px;color:#6b7280;margin-top:24px">Codes for signing in still come by email — those are not marketing.</p>`,
+        );
+      }
+      await unsubscribeFromEmail(userId);
+      return page('<p>Done — you will not get VOKVE emails about offers and updates. You can switch them back on in the app, under Notification Settings.</p>');
+    },
+  );
+
   app.use(versionGate);
   // Maintenance (RULES DV14): after the version gate, so a retired build is
   // still told to update; before every member route, the panel's excepted.
@@ -237,6 +275,7 @@ app.get("/", (req, res) => {
   v1.use(adminNutritionRouter);
   v1.use(adminUsersRouter);
   v1.use(adminAutomationsRouter);
+  v1.use(adminPopupsRouter);
   v1.use(adminSiteRouter);
   app.use('/v1', v1);
 

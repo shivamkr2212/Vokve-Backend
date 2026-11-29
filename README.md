@@ -551,6 +551,111 @@ thousand members the trail aggregation is the one to watch: `events` is indexed
 for one member's trail and for one event name across accounts, and a window
 sweep over every row is neither.
 
+### The lists behind the tiles
+
+Every count above has a list behind it, so the panel's tiles open the members
+they count:
+
+```sh
+# "Active today / this week / this month" as accounts, most recently seen first —
+# the same heartbeat read as dau/wau/mau, so `total` is the tile's number
+curl -s "$A/admin/users?active=1&sort=seen" -H "$K" | jq '{total, data: [.data[] | {name, lastSeenAt}]}'
+# "new in 30d"
+curl -s "$A/admin/users?joined=30" -H "$K" | jq '.total'
+
+# the trail across every member: who opened Home in the last 7 local days
+curl -s "$A/admin/activity/summary?screen=Home&days=7" -H "$K" | jq '{window, members, screenViews, events, sessions}'
+curl -s "$A/admin/activity/members?screen=Home&days=7&sort=most" -H "$K" | jq '.total, [.data[] | {name: .member.name, events, visits, lastAt}]'
+# one day, opens alone, on iOS; the matching rows newest first
+curl -s "$A/admin/activity/members?from=2026-11-27&to=2026-11-27&screen=Home&name=screen_view&platform=ios" -H "$K"
+curl -s "$A/admin/activity?screen=Home&days=1&limit=50" -H "$K" | jq '.data[] | {at, name, member: .member.name}, .nextCursor'
+```
+
+`/admin/activity*` (`admin/trail.service.ts`) reads `events` over **local days
+in the operator's zone** — `from`/`to` inclusive, or the last `days` ending
+today — at most 90 of them, refused (422) when backwards or longer. A `screen`
+matches everything done on that screen, not only opening it; add
+`name=screen_view` for opens alone. The summary's `screens`/`actions` are the
+whole window whatever is picked (they fill the panel's pickers). The event list
+is ordered by `at`, the phone's clock, not by arrival, so an event sent late
+from offline sits where it happened; its cursor is the last row's `at` and id.
+All three are `members.view`, because the answer names members, and all three
+inherit the trail's blind spot: an account with usage analytics off is in the
+heartbeat's counts and in none of these.
+
+### Campaigns by behaviour (RULES M13)
+
+A campaign is a scheduled message that grew an audience by behaviour, three
+channels and a coupon — same `notification_campaigns` rows, same hourly run.
+
+```sh
+# where members spend their time, per area of the app
+curl -s "$A/admin/activity/areas?days=14" -H "$K" | jq '.areas[] | {key, topOf, members, minutes}'
+
+# count an audience before saving anything: shoppers, and what each channel reaches
+curl -s -X POST "$A/admin/campaigns/audience" -H "$K" -H 'content-type: application/json' \
+  -d '{"segment":{"behaviour":{"topArea":"shop","days":14}},"category":"offer"}' | jq '{matched, reach}'
+
+# a discount for them: notification + email + banner on the Shop tab, once each
+curl -s -X POST "$A/admin/campaigns" -H "$K" -H 'content-type: application/json' -d '{
+  "name":"Shoppers 10%","category":"offer","title":"Hi {firstName}, 10% off","message":"Use {coupon} in the shop.",
+  "link":"shop","segment":{"behaviour":{"topArea":"shop"}},"schedule":{"kind":"daily","hour":10},
+  "channels":{"push":true,"email":true,"banner":true},
+  "email":{"subject":"A gift for you","ctaLabel":"Shop now","ctaUrl":"https://vokve.com"},
+  "banner":{"placement":"shop","ctaLabel":"Shop now","accent":"gold","days":7},
+  "couponCode":"SHOP10","frequency":{"kind":"once"}}'
+
+curl -s "$A/admin/campaigns/<id>" -H "$K" | jq '.results'                 # reached, read, emailed, taps, orders, coupon
+curl -s -X POST "$A/admin/campaigns/<id>/test" -H "$K" -H 'content-type: application/json' -d '{"userId":"usr_…"}'
+```
+
+Behaviour rules (`segment.behaviour`, all ANDed, over `days`): `topArea`,
+`area` + `areaMinMinutes`/`areaMinOpens`, `screen` + `screenMinOpens`, `did`,
+`didNot`. Areas are the app's screens grouped in `notifications/audience.ts`;
+time is the app's own `fromDurationMs`, each view capped at 30 minutes.
+
+**Email is off until a campaign mail service is set:** `MARKETING_SMTP_HOST`,
+`MARKETING_SMTP_PORT`, `MARKETING_SMTP_USER`, `MARKETING_SMTP_PASS`,
+`MARKETING_MAIL_FROM` (a domain the provider verified) and
+`MARKETING_MAIL_DAILY_LIMIT` (300) — never the OTP account. It reaches only
+members with a verified address and the app's Email Notifications switch on,
+and every mail links to `PUBLIC_BASE_URL/v1/email/unsubscribe` (signed; GET
+shows a button, POST unsubscribes; one-click headers for Gmail/Yahoo). The
+app reads its banners from `GET /v1/content/campaign-banners` and reports
+`POST …/:id/tap` and `…/:id/dismiss`.
+
+### App-open pop-ups (RULES M14)
+
+The window over Home the moment the app opens — an offer, a new product, a
+sponsor's ad. Each pop-up is a row in `app_popups`; the rules over all of
+them are ⚙ `popups.*` (`enabled`, `mode` single/carousel/rotate,
+`maxPerOpen`, `autoAdvanceSeconds`, `minMinutesBetween`,
+`resumeAfterMinutes`, `newMemberQuietHours`).
+
+```sh
+# a picture ad for everyone, once a day, tap opens the shop, with a coupon
+curl -s -X POST "$A/admin/popups" -H "$K" -H 'content-type: application/json' -d '{
+  "name":"Winter sale","layout":"image","imageUrl":"https://<bucket>/promo/winter.jpg","aspect":"4:5",
+  "ctaLabel":"Shop now","link":"shop","couponCode":"WINTER20","enabled":true,
+  "frequency":{"kind":"daily"},"display":{"delaySeconds":1,"closeAfterSeconds":2}}'
+
+# a sponsor's ad: marked Sponsored, opens their page, stops after 5,000 views, iPhones only
+#   "sponsor":{"on":true,"name":"Acme"},"link":"https://acme.example/?utm_source=vokve",
+#   "maxImpressions":5000,"audience":{"platform":"ios"}
+
+curl -s -X PUT "$A/admin/popups/settings" -H "$K" -H 'content-type: application/json' -d '{"mode":"carousel","maxPerOpen":3}'
+curl -s -X PUT "$A/admin/popups/order" -H "$K" -H 'content-type: application/json' -d '{"ids":["pop_…","pop_…"]}'
+curl -s -X POST "$A/admin/popups/<id>/test" -H "$K" -H 'content-type: application/json' -d '{"identifier":"me@example.com"}'
+curl -s "$A/admin/popups/<id>/explain?identifier=me@example.com" -H "$K" | jq '.checks'   # which rule stops it
+curl -s "$A/admin/popups/<id>?days=30" -H "$K" | jq '.results'                            # views, taps, orders after a tap
+```
+
+The app asks `GET /v1/content/popups?trigger=launch|resume` and reports
+`POST /v1/content/popups/:id/view|tap|close|never`. Frequency, the gap
+between windows and an impression budget count **views** (the pop-up on
+screen), once per member per pop-up per 30 s. Pictures go on the media
+library's `promo` shelf; one a pop-up uses cannot be deleted.
+
 ## Turning the step pipeline’s knobs
 
 Everything that decides what happens to a member’s steps was already config —

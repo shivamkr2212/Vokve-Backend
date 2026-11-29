@@ -17,7 +17,10 @@ import {
   type AutomationKey,
   type AutomationTemplate,
 } from './automations.catalog.js';
-import { NotificationAutomationModel, NotificationCampaignModel } from './automations.models.js';
+import { CampaignDeliveryModel, NotificationAutomationModel, NotificationCampaignModel } from './automations.models.js';
+import { campaignOptions, emailRecipients, liveCoupon, type CampaignRow } from './campaigns.shared.js';
+import { newId } from '../../lib/ids.js';
+import { sendCampaignEmail } from '../../lib/marketingMail.js';
 import { NotificationModel } from './models.js';
 import { notify, type NotifyResult } from './service.js';
 
@@ -121,7 +124,7 @@ async function zoneClocks(now: Date, fallbackZone: string): Promise<ZoneClock[]>
     .map(zone => ({ zone, hour: localHourOf(now, zone), day: localDayOf(now, zone), weekday: localWeekdayOf(now, zone) }));
 }
 
-interface Member {
+export interface Member {
   userId: string;
   name: string;
   clock: ZoneClock;
@@ -244,12 +247,12 @@ export async function deliver(delivery: Delivery, maxPerDay: number): Promise<{ 
 
 // ─── What each automation knows about a member ─────────────────────────────
 
-interface Basics {
+export interface Basics {
   goal: number;
   coins: number;
 }
 
-async function basicsOf(userIds: string[]): Promise<Map<string, Basics>> {
+export async function basicsOf(userIds: string[]): Promise<Map<string, Basics>> {
   const [settings, balances] = await Promise.all([
     UserSettingsModel.find({ _id: { $in: userIds } }, { dailyStepGoal: 1 }).lean(),
     CoinBalanceModel.find({ _id: { $in: userIds } }, { balanceMc: 1 }).lean(),
@@ -280,7 +283,7 @@ interface RunContext {
   basics: Map<string, Basics>;
 }
 
-const person = (member: Member, basics: Basics | undefined): Record<string, string | number> => ({
+export const person = (member: Member, basics: Basics | undefined): Record<string, string | number> => ({
   firstName: firstNameOf(member.name),
   goal: basics?.goal ?? 10_000,
   coins: basics?.coins ?? 0,
@@ -438,11 +441,12 @@ const EVALUATE: Partial<Record<AutomationKey, Evaluate>> = {
 
 export interface AutomationRun {
   enabled: boolean;
-  automations: Record<string, { due: number; sent: number; capped: number; skipped: number }>;
-  campaigns: Record<string, { due: number; sent: number; capped: number; skipped: number }>;
+  automations: Record<string, Tally>;
+  campaigns: Record<string, Tally>;
 }
 
-type Tally = { due: number; sent: number; capped: number; skipped: number };
+/** `sent` is feed rows written; a campaign also counts its emails and banners. */
+type Tally = { due: number; sent: number; capped: number; skipped: number; emailed?: number; banners?: number };
 const tally = (): Tally => ({ due: 0, sent: 0, capped: 0, skipped: 0 });
 
 function count(into: Tally, outcome: DeliveryOutcome): void {
@@ -587,19 +591,7 @@ async function celebrateGoals(now: Date, fallbackZone: string, maxPerDay: number
   return into;
 }
 
-// ─── Scheduled messages ────────────────────────────────────────────────────
-
-type CampaignRow = {
-  _id: string;
-  category: 'motivation' | 'information' | 'update' | 'offer';
-  title: string;
-  message: string;
-  link?: string | null;
-  segment?: Record<string, unknown>;
-  schedule: { kind: 'once' | 'daily' | 'weekly'; date?: string | null; weekdays?: number[] | null; hour: number };
-  startsOn?: string | null;
-  endsOn?: string | null;
-};
+// ─── Scheduled messages and campaigns ─────────────────────────────────────
 
 /** Whether a scheduled message is due on this member clock. */
 export function campaignDueOn(campaign: Pick<CampaignRow, 'schedule' | 'startsOn' | 'endsOn'>, clock: ZoneClock): boolean {
@@ -613,9 +605,129 @@ export function campaignDueOn(campaign: Pick<CampaignRow, 'schedule' | 'startsOn
 }
 
 /**
- * The operator's scheduled messages that are due this hour. The segment is
- * the broadcast's (resolved the same way, with the same ceiling), narrowed
- * to the members whose own clock is at the hour.
+ * The members of `userIds` a campaign is done with for now (RULES M13):
+ * anyone it ever reached for `once`, anyone it reached inside the window
+ * for `cooldown`. `every_run` is keyed to the date instead, so nobody here.
+ */
+async function alreadyReached(campaign: CampaignRow, userIds: string[], now: Date): Promise<Set<string>> {
+  const { frequency } = campaignOptions(campaign);
+  if (frequency.kind === 'every_run' || userIds.length === 0) return new Set();
+  const filter: Record<string, unknown> = { campaignId: campaign._id, userId: { $in: userIds }, test: false };
+  if (frequency.kind === 'cooldown') filter.at = { $gte: new Date(now.getTime() - (frequency.days ?? 7) * DAY_MS) };
+  return new Set((await CampaignDeliveryModel.distinct('userId', filter)).map(String));
+}
+
+export interface CampaignReach {
+  /** Whether any channel reached the member, which is when a delivery row is written. */
+  reached: boolean;
+  push: DeliveryOutcome | null;
+  pushed: boolean;
+  email: string | null;
+  banner: boolean;
+}
+
+export interface CampaignContext {
+  now: Date;
+  maxPerDay: number;
+  basics: Map<string, Basics>;
+  /** The campaign's coupon if it is still live; a dead one is left out of the words. */
+  coupon: { code: string; title: string } | null;
+  /** Who among this run's members an email may go to (`emailRecipients`). */
+  emails: Map<string, string>;
+  /** A test from the panel: once, now, past the cap and the frequency, and kept out of the figures. */
+  test?: boolean;
+}
+
+/**
+ * One campaign to one member, on every channel it uses (RULES M13): the
+ * notification through the same `deliver()` as every automated message
+ * (their switch, the daily cap, quiet hours), the email through the
+ * marketing sender, the banner by writing how long it shows. A delivery
+ * row is written only when something reached them.
+ */
+export async function deliverCampaign(campaign: CampaignRow, member: Member, ctx: CampaignContext): Promise<CampaignReach> {
+  const options = campaignOptions(campaign);
+  const route = CATEGORY_ROUTE[campaign.category];
+  const occasion = ctx.test ? `test-${ctx.now.getTime()}` : options.frequency.kind === 'once' ? 'once' : member.clock.day;
+  const vars = { ...person(member, ctx.basics.get(member.userId)), coupon: ctx.coupon?.code ?? '' };
+  const title = renderTemplate(campaign.title, vars);
+  const message = renderTemplate(campaign.message, vars);
+  const reach: CampaignReach = { reached: false, push: null, pushed: false, email: null, banner: false };
+
+  if (options.channels.push) {
+    const result = await deliver(
+      {
+        userId: member.userId,
+        clock: member.clock,
+        origin: ctx.test ? `test:campaign:${campaign._id}` : `campaign:${campaign._id}`,
+        // `<campaign>:<date>` is the key a push-only row has always used, so
+        // a campaign that grew channels does not send twice on its first run.
+        dedupeKey: ctx.test ? `test:campaign:${campaign._id}:${ctx.now.getTime()}` : `campaign:${campaign._id}:${occasion}`,
+        topic: route.topic,
+        preference: route.preference,
+        dropInQuietHours: false,
+        exemptFromCap: Boolean(ctx.test),
+        title,
+        message,
+        link: campaign.link ?? null,
+        now: ctx.now,
+      },
+      ctx.maxPerDay,
+    );
+    reach.push = result.outcome;
+    reach.pushed = result.push === 'sent';
+    if (result.outcome === 'created') reach.reached = true;
+  }
+
+  if (options.channels.email) {
+    const to = ctx.emails.get(member.userId);
+    if (!to) reach.email = 'no_consent';
+    else {
+      reach.email = await sendCampaignEmail({
+        to,
+        userId: member.userId,
+        subject: renderTemplate(options.email.subject || campaign.title, vars).slice(0, 150),
+        title,
+        message,
+        coupon: ctx.coupon,
+        cta: options.email.ctaUrl ? { label: options.email.ctaLabel || 'Open VOKVE', url: options.email.ctaUrl } : null,
+      });
+      if (reach.email === 'sent') reach.reached = true;
+    }
+  }
+
+  if (options.channels.banner) {
+    reach.banner = true;
+    reach.reached = true;
+  }
+
+  if (reach.reached) {
+    await CampaignDeliveryModel.create({
+      _id: newId('cdl'),
+      key: `${campaign._id}:${member.userId}:${occasion}`,
+      campaignId: campaign._id,
+      userId: member.userId,
+      day: member.clock.day,
+      at: ctx.now,
+      test: Boolean(ctx.test),
+      push: reach.push,
+      pushed: reach.pushed,
+      email: reach.email,
+      banner: { until: reach.banner ? new Date(ctx.now.getTime() + options.banner.days * DAY_MS) : null },
+      coupon: ctx.coupon?.code ?? null,
+    }).catch((error: { code?: number }) => {
+      // A second run of the same hour: the first one's row stands.
+      if (error?.code !== 11000) throw error;
+    });
+  }
+  return reach;
+}
+
+/**
+ * The operator's campaigns that are due this hour. The segment is the
+ * broadcast's (resolved the same way, with the same ceiling, behaviour
+ * included), narrowed to the members whose own clock is at the hour and
+ * then to the ones the campaign's frequency still allows.
  */
 async function runCampaigns(now: Date, clocks: ZoneClock[], fallbackZone: string, maxPerDay: number): Promise<Record<string, Tally>> {
   const out: Record<string, Tally> = {};
@@ -625,39 +737,33 @@ async function runCampaigns(now: Date, clocks: ZoneClock[], fallbackZone: string
   for (const campaign of campaigns) {
     const dueClocks = clocks.filter(clock => campaignDueOn(campaign, clock));
     if (dueClocks.length === 0) continue;
-    const into = (out[campaign._id] = tally());
+    const into = (out[campaign._id] = { ...tally(), emailed: 0, banners: 0 });
     const segment = segmentSchema.safeParse(campaign.segment ?? {});
     const inSegment = new Set(await resolveSegment(segment.success ? segment.data : {}));
-    const members: Member[] = [];
+    let members: Member[] = [];
     for (const clock of dueClocks) {
       const zoneMembers = await membersAt([clock], fallbackZone, clock.hour, [clock.weekday]);
       members.push(...zoneMembers.filter(member => inSegment.has(member.userId)));
     }
+    const done = await alreadyReached(campaign, members.map(member => member.userId), now);
+    members = members.filter(member => !done.has(member.userId));
     into.due = members.length;
     if (members.length === 0) continue;
-    const basics = await basicsOf(members.map(member => member.userId));
+
+    const options = campaignOptions(campaign);
     const route = CATEGORY_ROUTE[campaign.category];
+    const userIds = members.map(member => member.userId);
+    const [basics, coupon, emails] = await Promise.all([
+      basicsOf(userIds),
+      liveCoupon(options.couponCode, now),
+      options.channels.email ? emailRecipients(userIds, route.preference) : Promise.resolve(new Map<string, string>()),
+    ]);
 
     await inBatches(members, async member => {
-      const vars = person(member, basics.get(member.userId));
-      const { outcome } = await deliver(
-        {
-          userId: member.userId,
-          clock: member.clock,
-          origin: `campaign:${campaign._id}`,
-          dedupeKey: `campaign:${campaign._id}:${member.clock.day}`,
-          topic: route.topic,
-          preference: route.preference,
-          dropInQuietHours: false,
-          exemptFromCap: false,
-          title: renderTemplate(campaign.title, vars),
-          message: renderTemplate(campaign.message, vars),
-          link: campaign.link ?? null,
-          now,
-        },
-        maxPerDay,
-      );
-      count(into, outcome);
+      const reach = await deliverCampaign(campaign, member, { now, maxPerDay, basics, coupon, emails });
+      if (reach.push) count(into, reach.push);
+      if (reach.email === 'sent') into.emailed! += 1;
+      if (reach.banner) into.banners! += 1;
     });
     await NotificationCampaignModel.updateOne({ _id: campaign._id }, { $set: { lastRunAt: now } });
   }

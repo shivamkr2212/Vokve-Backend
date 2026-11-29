@@ -14,6 +14,14 @@ import {
 } from './releases.service.js';
 import { analyticsOverview, recentSignups } from './analytics.service.js';
 import {
+  fleetTrailEvents,
+  fleetTrailEventsQuery,
+  fleetTrailMembers,
+  fleetTrailMembersQuery,
+  fleetTrailSummary,
+  fleetTrailSummaryQuery,
+} from './trail.service.js';
+import {
   addIconWindow,
   appIconSettings,
   iconWindowBody,
@@ -296,7 +304,15 @@ const usersQuery = z.object({
    * from the consent report, so "412 have offers off" names them.
    */
   silenced: notificationPreferenceSchema.optional(),
-  sort: z.enum(['newest', 'oldest', 'name', 'trust']).default('newest'),
+  /**
+   * Seen in the last this-many days by the heartbeat — the list behind the
+   * dashboard's "Active today" (1), "this week" (7) and "this month" (30).
+   */
+  active: z.coerce.number().int().min(1).max(90).optional(),
+  /** Signed up in the last this-many days — the list behind "new in 30d". */
+  joined: z.coerce.number().int().min(1).max(365).optional(),
+  /** `seen` is most recently here first, which is how an active list reads. */
+  sort: z.enum(['newest', 'oldest', 'name', 'trust', 'seen']).default('newest'),
 });
 
 /** Which account is being asked about — the way in to everything below. */
@@ -411,6 +427,28 @@ const signupsQuery = z.object({ limit: z.coerce.number().int().min(1).max(50).de
 adminUsersRouter.get('/admin/analytics/signups', validate('query', signupsQuery), async (req, res) => {
   const { limit } = req.query as unknown as z.infer<typeof signupsQuery>;
   res.json(await recentSignups(limit));
+});
+
+// ─── The trail across every member (RULES P13) ──────────────────────────────
+
+/**
+ * "How many members opened Home yesterday — and which ones." The same
+ * events a member's own trail reads, filtered by screen, event and platform
+ * over a window of local days in the operator's zone. Gated as a member read
+ * because the answer names members.
+ */
+adminUsersRouter.get('/admin/activity/summary', validate('query', fleetTrailSummaryQuery), async (req, res) => {
+  res.json(await fleetTrailSummary(req.query as unknown as z.infer<typeof fleetTrailSummaryQuery>, req.ctx.timezone));
+});
+
+/** One row per member the filter matched — the "which ones" behind the summary's count. */
+adminUsersRouter.get('/admin/activity/members', validate('query', fleetTrailMembersQuery), async (req, res) => {
+  res.json(await fleetTrailMembers(req.query as unknown as z.infer<typeof fleetTrailMembersQuery>, req.ctx.timezone));
+});
+
+/** The matching events themselves, newest first, each naming its member. */
+adminUsersRouter.get('/admin/activity', validate('query', fleetTrailEventsQuery), async (req, res) => {
+  res.json(await fleetTrailEvents(req.query as unknown as z.infer<typeof fleetTrailEventsQuery>, req.ctx.timezone));
 });
 
 // ─── Step coins before they are switched on (D-05) ─────────────────────────

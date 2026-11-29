@@ -1260,6 +1260,38 @@ export const CONFIG_DEFAULTS = {
      */
     activeWithinDays: 30,
   },
+  /**
+   * The app-open pop-ups (RULES M14): the banner in a window over Home when
+   * the app opens. Each pop-up's picture, schedule, audience and frequency
+   * live in `app_popups`; these are the rules over all of them.
+   */
+  popups: {
+    /** Off stops every pop-up at once; nothing else is touched. */
+    enabled: true,
+    /**
+     * How several live pop-ups share one open: `single` shows the first by
+     * priority, `carousel` shows up to `maxPerOpen` to swipe through, and
+     * `rotate` shows one a time, the next one on the next open.
+     */
+    mode: 'carousel' as 'single' | 'carousel' | 'rotate',
+    /** The most one carousel holds. */
+    maxPerOpen: 3,
+    /** Seconds a carousel stays on one before moving on by itself; 0 waits for a swipe. */
+    autoAdvanceSeconds: 5,
+    /**
+     * The least time between two pop-up windows for one member, in minutes,
+     * whatever each pop-up's own frequency says — so somebody opening the
+     * app ten times an hour is not shown ten windows.
+     */
+    minMinutesBetween: 30,
+    /**
+     * A return from the background after at least this many minutes away
+     * counts as an app open. 0 is cold starts only.
+     */
+    resumeAfterMinutes: 30,
+    /** No pop-up in a member's first hours, while they are finding their way around. 0 is none. */
+    newMemberQuietHours: 0,
+  },
 };
 
 export type AppConfig = typeof CONFIG_DEFAULTS;

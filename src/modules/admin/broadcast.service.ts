@@ -3,6 +3,7 @@ import { notificationPreferenceSchema, notificationTopicSchema } from '../../con
 import { Errors } from '../../lib/errors.js';
 import { logger } from '../../lib/logger.js';
 import { DeviceModel } from '../devices/models.js';
+import { behaviourSchema, hasBehaviour, membersByBehaviour } from '../notifications/audience.js';
 import { UserModel } from '../identity/models.js';
 import { notify } from '../notifications/service.js';
 import { AuditLogModel } from '../platform/models.js';
@@ -42,6 +43,11 @@ export const segmentSchema = z
     notSeenForDays: z.coerce.number().int().min(1).max(365).optional(),
     /** Only accounts with a phone that could show a push at all. */
     pushableOnly: z.coerce.boolean().optional(),
+    /**
+     * What they do in the app (RULES M13): the area they spend most time
+     * in, a screen they keep opening, something they did or did not do.
+     */
+    behaviour: behaviourSchema.optional(),
   })
   .strict();
 export type Segment = z.infer<typeof segmentSchema>;
@@ -74,9 +80,18 @@ export async function resolveSegment(segment: Segment, limit = MAX_RECIPIENTS): 
     deviceFilter.lastSeenAt = { $gte: new Date(Date.now() - segment.seenWithinDays * DAY_MS) };
     needsDevices = true;
   }
-  if (needsDevices) {
-    const ids = await DeviceModel.distinct('userId', deviceFilter);
-    filter._id = { $in: ids };
+  let ids: string[] | null = null;
+  if (needsDevices) ids = (await DeviceModel.distinct('userId', deviceFilter)).map(String);
+  const behaviour = hasBehaviour(segment.behaviour) ? await membersByBehaviour(segment.behaviour) : null;
+  if (behaviour?.include) {
+    const picked = behaviour.include;
+    ids = ids === null ? [...picked] : ids.filter(id => picked.has(id));
+  }
+  if (ids !== null) filter._id = { $in: ids };
+  if (behaviour && behaviour.exclude.size > 0) {
+    // Taken out in the query rather than after the limit, so the ceiling
+    // counts the members who will actually be sent to.
+    filter._id = { ...((filter._id as object | undefined) ?? {}), $nin: [...behaviour.exclude] };
   }
 
   let users = await UserModel.find(filter, { _id: 1 }).limit(limit + 1).lean();

@@ -120,7 +120,7 @@ export async function setMaintenance(actor: string, body: MaintenanceBody) {
 }
 
 /** Every spelling of a phone number a member might have been stored under. */
-function phoneCandidates(raw: string): string[] {
+export function phoneCandidates(raw: string): string[] {
   const digits = raw.replace(/\D/g, '');
   const out = new Set([raw, raw.replace(/[\s-]/g, '')]);
   if (digits) out.add(`+${digits}`);

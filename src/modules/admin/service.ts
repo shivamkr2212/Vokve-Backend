@@ -44,7 +44,15 @@ export interface FindUsersQuery {
   status?: 'any' | 'frozen' | 'deleted' | 'unverified' | 'deleting';
   /** One subject switched off — the drill-down from the consent report. */
   silenced?: NotificationPreferenceKey;
-  sort: 'newest' | 'oldest' | 'name' | 'trust';
+  /**
+   * Seen in the last this-many days, by the device heartbeat — the same
+   * read as the dashboard's "Active today / this week / this month", so the
+   * list behind the tile is as long as the tile says.
+   */
+  active?: number;
+  /** Signed up in the last this-many days — the "new in 30d" behind the Members tile. */
+  joined?: number;
+  sort: 'newest' | 'oldest' | 'name' | 'trust' | 'seen';
 }
 
 /**
@@ -88,12 +96,20 @@ export async function findUsers(query: FindUsersQuery) {
     default:
       break;
   }
+  if (query.joined) filter.createdAt = { $gte: new Date(Date.now() - query.joined * DAY_MS) };
+
+  // The filters answered by another collection narrow the accounts to a set
+  // of ids. Each ANDs with those before it rather than replacing them (and
+  // with the search above), so "active today, on iOS, offers off" is all three.
+  let ids: string[] | null = null;
+  const narrow = (next: string[]) => {
+    const previous = ids === null ? null : new Set(ids);
+    ids = previous === null ? next : next.filter(id => previous.has(id));
+  };
   if (query.platform) {
     // A platform belongs to an install, not to an account, so this reads as
-    // "accounts with a live install on that platform". It ANDs with the
-    // search above rather than replacing it.
-    const ids = await DeviceModel.distinct('userId', { platform: query.platform, revokedAt: null });
-    filter._id = { $in: ids };
+    // "accounts with a live install on that platform".
+    narrow((await DeviceModel.distinct('userId', { platform: query.platform, revokedAt: null })).map(String));
   }
   if (query.silenced) {
     // The accounts that turned one subject off (RULES P14). Only accounts
@@ -103,14 +119,17 @@ export async function findUsers(query: FindUsersQuery) {
     const silenced = await NotificationPreferencesModel.distinct('_id', {
       [`categories.${query.silenced}`]: false,
     });
-    // ANDed with a platform filter rather than replacing it, so the two
-    // narrow together instead of the later one winning.
-    const existing = (filter._id as { $in?: string[] } | string | undefined) ?? undefined;
-    const previous =
-      existing && typeof existing === 'object' && Array.isArray(existing.$in) ? existing.$in : null;
-    const ids = (silenced as unknown as string[]).map(String);
-    filter._id = { $in: previous ? ids.filter(id => previous.includes(id)) : ids };
+    narrow((silenced as unknown as string[]).map(String));
   }
+  if (query.active) {
+    // Exactly the heartbeat read behind the dashboard's DAU/WAU/MAU
+    // (`analytics.service.ts`, RULES DV1): any install, any request.
+    const since = new Date(Date.now() - query.active * DAY_MS);
+    narrow((await DeviceModel.distinct('userId', { lastSeenAt: { $gte: since } })).map(String));
+  }
+  if (ids !== null) filter._id = { $in: ids };
+
+  if (query.sort === 'seen') return findUsersBySeen(filter, query);
 
   const order: Record<string, 1 | -1> =
     query.sort === 'oldest'
@@ -122,15 +141,53 @@ export async function findUsers(query: FindUsersQuery) {
           : { createdAt: -1 };
 
   const [users, total] = await Promise.all([
-    UserModel.find(filter)
-      .select({ email: 1, phone: 1, name: 1, trust: 1, createdAt: 1, emailVerifiedAt: 1, phoneVerifiedAt: 1, deletedAt: 1, flags: 1, deletion: 1, country: 1 })
-      .sort(order)
-      .skip(query.offset)
-      .limit(query.limit)
-      .lean(),
+    readUserRows(filter).sort(order).skip(query.offset).limit(query.limit),
     UserModel.countDocuments(filter),
   ]);
+  return userRows(users, total, query);
+}
 
+/** The fields a row of the member list shows, and nothing else. */
+const readUserRows = (filter: Record<string, unknown>) =>
+  UserModel.find(filter)
+    .select({
+      email: 1, phone: 1, name: 1, trust: 1, createdAt: 1, emailVerifiedAt: 1, phoneVerifiedAt: 1,
+      deletedAt: 1, flags: 1, deletion: 1, country: 1,
+    })
+    .lean();
+type UserRowDoc = Awaited<ReturnType<typeof readUserRows>>[number];
+
+/**
+ * Most recently seen first — the order a "who is here today" list wants.
+ *
+ * "Seen" lives on the installs rather than the account, so the order is
+ * taken from the devices: the accounts the filter matched, each at its
+ * newest live install's heartbeat, newest first. An account with no live
+ * install has never been seen and goes after all of them, newest sign-up
+ * first. The page is cut from that order and only its rows are read in full.
+ */
+async function findUsersBySeen(filter: Record<string, unknown>, query: FindUsersQuery) {
+  const matched = (await UserModel.find(filter).select({ _id: 1 }).sort({ createdAt: -1 }).lean()).map(user =>
+    String(user._id),
+  );
+  const seen = matched.length === 0 ? [] : await DeviceModel.aggregate<{ _id: string }>([
+    { $match: { userId: { $in: matched }, revokedAt: null } },
+    { $group: { _id: '$userId', lastSeenAt: { $max: '$lastSeenAt' } } },
+    { $sort: { lastSeenAt: -1, _id: 1 } },
+    { $project: { _id: 1 } },
+  ]);
+  const seenIds = seen.map(row => row._id);
+  const seenSet = new Set(seenIds);
+  const ordered = [...seenIds, ...matched.filter(id => !seenSet.has(id))];
+  const pageIds = ordered.slice(query.offset, query.offset + query.limit);
+
+  const docs = pageIds.length === 0 ? [] : await readUserRows({ _id: { $in: pageIds } });
+  const byId = new Map(docs.map(doc => [String(doc._id), doc]));
+  return userRows(pageIds.flatMap(id => byId.get(id) ?? []), ordered.length, query);
+}
+
+/** One page of accounts, each beside the phone it is used on and when it was last here. */
+async function userRows(users: UserRowDoc[], total: number, query: FindUsersQuery) {
   const devices = users.length === 0 ? [] : await DeviceModel.aggregate<{
     _id: string; lastSeenAt: Date; devices: number; installedAt: Date; platform: string; appVersion: string;
   }>([

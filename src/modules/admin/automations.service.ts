@@ -19,6 +19,14 @@ import { loadAutomation, loadAutomations, originStats, previewAutomation } from 
 import { notify } from '../notifications/service.js';
 import { AppConfigModel, AuditLogModel } from '../platform/models.js';
 import { segmentSchema } from './broadcast.service.js';
+import { CouponModel } from '../commerce/models.js';
+import {
+  BANNER_ACCENTS,
+  BANNER_PLACEMENTS,
+  FREQUENCIES,
+  campaignOptions,
+  type CampaignRow,
+} from '../notifications/campaigns.shared.js';
 
 /**
  * The automated messages, as the operator runs them (RULES M11).
@@ -128,6 +136,7 @@ export async function listAutomations(now = new Date()) {
         startsOn: campaign.startsOn ?? null,
         endsOn: campaign.endsOn ?? null,
         enabled: campaign.enabled,
+        ...campaignOptions(campaign as unknown as CampaignRow),
         state: !campaign.enabled ? 'off' : finished ? 'finished' : 'scheduled',
         lastRunAt: campaign.lastRunAt?.toISOString() ?? null,
         createdBy: campaign.createdBy ?? null,
@@ -339,6 +348,13 @@ const scheduleBody = z
     if (schedule.kind === 'weekly' && !schedule.weekdays?.length) ctx.addIssue({ code: 'custom', path: ['weekdays'], message: 'Pick the days it goes out on.' });
   });
 
+const httpsUrl = z
+  .string()
+  .trim()
+  .url('A whole address, starting https://')
+  .max(500)
+  .refine(value => value.startsWith('https://'), 'Use an https:// address.');
+
 export const campaignBody = z
   .object({
     name: z.string().trim().min(1).max(80),
@@ -351,6 +367,35 @@ export const campaignBody = z
     startsOn: isoDate.nullable().optional(),
     endsOn: isoDate.nullable().optional(),
     enabled: z.boolean().default(true),
+    /** How it reaches them (RULES M13). Left out, it is a notification, as it always was. */
+    channels: z
+      .object({ push: z.boolean().default(true), email: z.boolean().default(false), banner: z.boolean().default(false) })
+      .strict()
+      .default({ push: true, email: false, banner: false }),
+    email: z
+      .object({
+        subject: z.string().trim().max(150).nullable().optional(),
+        ctaLabel: z.string().trim().max(40).nullable().optional(),
+        ctaUrl: httpsUrl.nullable().optional(),
+      })
+      .strict()
+      .optional(),
+    banner: z
+      .object({
+        placement: z.enum(BANNER_PLACEMENTS).default('home'),
+        ctaLabel: z.string().trim().min(1).max(30).default('Open'),
+        accent: z.enum(BANNER_ACCENTS).default('brand'),
+        emoji: z.string().trim().min(1).max(16).default('\u{1F381}'),
+        days: z.number().int().min(1).max(30).default(7),
+      })
+      .strict()
+      .optional(),
+    /** An existing coupon the words can name as `{coupon}`. */
+    couponCode: z.string().trim().max(32).nullable().optional(),
+    frequency: z
+      .object({ kind: z.enum(FREQUENCIES), days: z.number().int().min(1).max(365).nullable().optional() })
+      .strict()
+      .default({ kind: 'every_run' }),
     note: z.string().trim().max(300).optional(),
   })
   .strict();
@@ -363,6 +408,28 @@ async function checkCampaign(body: CampaignBody, isNew: boolean): Promise<void> 
   if (title) problems.title = title;
   if (message) problems.message = message;
   if (body.startsOn && body.endsOn && body.endsOn < body.startsOn) problems.endsOn = 'It ends before it starts.';
+  if (!body.channels.push && !body.channels.email && !body.channels.banner) {
+    problems.channels = 'Pick at least one way to reach them: notification, email or banner.';
+  }
+  if (body.frequency.kind === 'cooldown' && !body.frequency.days) {
+    problems['frequency.days'] = 'Say after how many days it may go to the same member again.';
+  }
+  const usesCoupon = [body.title, body.message, body.email?.subject ?? ''].some(text => text.includes('{coupon}'));
+  if (body.couponCode) {
+    const coupon = await CouponModel.findById(body.couponCode.trim().toUpperCase(), { active: 1, endsAt: 1 }).lean();
+    if (!coupon) problems.couponCode = `There is no coupon ${body.couponCode.toUpperCase()}. Make it on Coupons first.`;
+    else if (!coupon.active) problems.couponCode = `${body.couponCode.toUpperCase()} is switched off, so nobody could use it.`;
+    else if (coupon.endsAt && coupon.endsAt < new Date()) problems.couponCode = `${body.couponCode.toUpperCase()} has already ended.`;
+  } else if (usesCoupon) {
+    problems.couponCode = 'The words use {coupon} but no coupon is attached.';
+  }
+  if (body.channels.email && body.email?.subject) {
+    const subject = checkWords(body.email.subject, CAMPAIGN_VARIABLES, 'Subject');
+    if (subject) problems['email.subject'] = subject;
+  }
+  if (body.channels.email && body.email?.ctaLabel && !body.email.ctaUrl) {
+    problems['email.ctaUrl'] = 'A button needs the address it opens.';
+  }
   const today = localDayOf(new Date(), (await getConfig()).locale.timezone);
   if (isNew && body.schedule.kind === 'once' && (body.schedule.date ?? '') < today) {
     problems['schedule.date'] = 'That day has gone.';
@@ -387,6 +454,21 @@ function campaignFields(body: CampaignBody) {
     startsOn: body.startsOn ?? null,
     endsOn: body.endsOn ?? null,
     enabled: body.enabled,
+    channels: body.channels,
+    email: {
+      subject: body.email?.subject || null,
+      ctaLabel: body.email?.ctaLabel || null,
+      ctaUrl: body.email?.ctaUrl || null,
+    },
+    banner: {
+      placement: body.banner?.placement ?? 'home',
+      ctaLabel: body.banner?.ctaLabel ?? 'Open',
+      accent: body.banner?.accent ?? 'brand',
+      emoji: body.banner?.emoji ?? '\u{1F381}',
+      days: body.banner?.days ?? 7,
+    },
+    couponCode: body.couponCode ? body.couponCode.trim().toUpperCase() : null,
+    frequency: { kind: body.frequency.kind, days: body.frequency.kind === 'cooldown' ? body.frequency.days ?? null : null },
   };
 }
 
