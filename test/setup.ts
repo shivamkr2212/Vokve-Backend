@@ -56,6 +56,15 @@ process.env.JWT_SECRET_PREVIOUS = '';
 // at the live site. `contactDetails.test.ts` sets its own and stubs fetch.
 process.env.SITE_REVALIDATE_URL = '';
 process.env.SITE_REVALIDATE_SECRET = '';
+// Nor to the owner's ops channels: a developer's `.env` carries the real
+// Telegram bot, and the suite drives failure paths on purpose (no Apple key,
+// Apple answering 503, a 500 route) — each of which raises an alert. Those
+// landed on the owner's phone tagged "[test]". `alerting.test.ts` sets its
+// own channels on `env` and stubs fetch.
+process.env.OPS_TELEGRAM_BOT_TOKEN = '';
+process.env.OPS_TELEGRAM_CHAT_ID = '';
+process.env.OPS_WEBHOOK_URL = '';
+process.env.OPS_EMAIL = '';
 
 let replSet: MongoMemoryReplSet;
 
