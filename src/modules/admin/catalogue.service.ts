@@ -4,7 +4,7 @@ import { ApiError, Errors } from '../../lib/errors.js';
 import { itemModeInForce, moneyPaymentsAccepted, shopModeInForce } from '../../lib/payments.js';
 import { shopBadgeSchema } from '../../contracts/index.js';
 import { CartModel, OrderModel, ReviewModel, ShopInventoryModel, ShopItemModel, WishlistModel } from '../commerce/models.js';
-import { mediaByFilename } from './media.service.js';
+import { mediaByName, nameKeyOf } from './media.service.js';
 import { UserModel } from '../identity/models.js';
 import { AuditLogModel } from '../platform/models.js';
 import { assertShelf } from './categories.service.js';
@@ -122,6 +122,8 @@ export interface ItemImportResult {
   updated: number;
   /** Rows the sheet named twice; the last one wins. */
   duplicates: number;
+  /** Rows with no image column that were given photos named after their ID (`travel-bottle.jpg`, `travel-bottle-2.jpg`). */
+  imagesById: number;
   failed: { line: number | null; title: string; reason: string }[];
   /** The slugs written, for the audit trail and the panel's confirmation. */
   ids: string[];
@@ -196,19 +198,29 @@ export async function importItems(
   options: { dryRun?: boolean } = {},
 ): Promise<ItemImportResult> {
   const dryRun = options.dryRun === true;
-  const existing = await ShopItemModel.find({}, { _id: 1, paymentMode: 1 }).lean<{ _id: string; paymentMode?: string | null }[]>();
+  const existing = await ShopItemModel.find({}, { _id: 1, paymentMode: 1, imageUrl: 1, images: 1 }).lean<
+    { _id: string; paymentMode?: string | null; imageUrl?: string | null; images?: string[] }[]
+  >();
   const known = new Set(existing.map(row => row._id));
   const modeBefore = new Map(existing.map(row => [row._id, row.paymentMode ?? null]));
+  const hasPhotos = new Set(existing.filter(row => row.imageUrl || (row.images?.length ?? 0) > 0).map(row => row._id));
   // One read for the whole sheet. A two-thousand-row import would otherwise
   // be two thousand round trips to answer a question the library can answer
   // once (RULES R18).
-  const library = await mediaByFilename();
+  const library = await mediaByName();
+  // Every product this sheet or the shelf names, so `bottle-2.jpg` is not
+  // taken as the second photo of `bottle` when `bottle-2` is a product too.
+  const productIds = new Set([
+    ...known,
+    ...rows.map(row => row.id ?? slugOfTitle(row.title.trim())),
+  ]);
 
   const failed: ItemImportResult['failed'] = [];
   const ids: string[] = [];
   let created = 0;
   let updated = 0;
   let duplicates = 0;
+  let imagesById = 0;
   const seen = new Set<string>();
 
   for (const row of rows) {
@@ -237,11 +249,18 @@ export async function importItems(
       failed.push({
         line,
         title,
-        reason: `No uploaded image called ${resolved.missing.join(', ')}. Upload it in Images first, or put a full URL in the column.`,
+        reason: `No uploaded image called ${resolved.missing.join(', ')}. Upload it in Images first (the name has to match; the .jpg may be left off), or put a full URL in the column.`,
       });
       continue;
     }
-    const withImages = { ...item, ...resolved.patch };
+    // No image column at all: the photos named after the product, where
+    // there are some — but never over photos a product already has, since a
+    // blank cell is not somebody asking for them to be swapped.
+    let byId: string[] = [];
+    if (item.imageUrl == null && item.images === undefined && !hasPhotos.has(id)) {
+      byId = photosNamedFor(id, library, productIds);
+    }
+    const withImages = byId.length > 0 ? { ...item, images: byId, imageUrl: byId[0] } : { ...item, ...resolved.patch };
 
     try {
       if (dryRun) {
@@ -252,11 +271,16 @@ export async function importItems(
         assertSellable(withImages.paymentMode, modeBefore.get(id));
         if (known.has(id)) updated += 1;
         else created += 1;
+        if (byId.length > 0) imagesById += 1;
         continue;
       }
       const result = await saveItem(actor, { ...withImages, id, title });
       if (result.created) created += 1;
       else updated += 1;
+      if (byId.length > 0) {
+        imagesById += 1;
+        hasPhotos.add(id);
+      }
       // A sheet that names the same product twice is one product: the
       // second row corrects the first rather than adding a twin.
       known.add(id);
@@ -275,11 +299,11 @@ export async function importItems(
       subjectType: 'shop_item',
       subjectId: 'import',
       before: null,
-      after: { created, updated, duplicates, failed: failed.length, ids: ids.slice(0, 50) },
+      after: { created, updated, duplicates, imagesById, failed: failed.length, ids: ids.slice(0, 50) },
     });
   }
 
-  return { dryRun, created, updated, duplicates, failed, ids };
+  return { dryRun, created, updated, duplicates, imagesById, failed, ids };
 }
 
 export const catalogueQuery = z.object({
@@ -727,14 +751,19 @@ export async function deleteItem(actor: string, id: string, note?: string) {
  * Turns an import row's image column into URLs.
  *
  * Three things may be in that column and all three are reasonable: a full
- * URL (somebody is already hosting it), a filename of something uploaded to
- * the library, or nothing. A filename that matches nothing is the one case
+ * URL (somebody is already hosting it), the name of something uploaded to
+ * the library, or nothing. A name that matches nothing is the one case
  * that must *stop* the row — writing the product without its picture would
  * leave an operator to discover the gap on a shelf, item by item, rather
  * than in the dry run that exists precisely to tell them first.
  *
- * Matched without case, because `Bottle.JPG` on a Mac and `bottle.jpg` in
- * the sheet are the same file to everybody except a computer.
+ * Matched the way the library keeps names unique (`nameKeyOf`): without
+ * case, without the image extension and without a folder, because
+ * `Bottle.JPG` on a Mac, `bottle.jpg` in the sheet and `shoes/bottle` are
+ * the same picture to everybody except a computer.
+ *
+ * The cover is also written to `imageUrl`, as the product form does, so the
+ * older screens that read the single photo show the same one.
  */
 function resolveImages(
   item: { imageUrl?: string | null; images?: string[] },
@@ -746,7 +775,7 @@ function resolveImages(
     const entry = value.trim();
     if (!entry) return null;
     if (/^https?:\/\//i.test(entry)) return entry;
-    const found = library.get(entry.toLowerCase());
+    const found = library.get(nameKeyOf(entry));
     if (found) return found;
     missing.push(entry);
     return null;
@@ -756,7 +785,28 @@ function resolveImages(
   if (item.imageUrl != null) patch.imageUrl = resolve(item.imageUrl);
   if (item.images) {
     patch.images = item.images.map(resolve).filter((url): url is string => url !== null);
+    if (item.imageUrl == null && patch.images.length > 0) patch.imageUrl = patch.images[0];
   }
 
   return { patch, missing };
+}
+
+/**
+ * The photos named after a product, for a row with no image column:
+ * `travel-bottle` is the cover, then `travel-bottle-1` … `travel-bottle-10`
+ * in order, up to the ten a gallery holds. A numbered name that is itself
+ * a product's ID belongs to that product, not to this one's gallery.
+ */
+function photosNamedFor(id: string, library: Map<string, string>, productIds: Set<string>): string[] {
+  const urls: string[] = [];
+  const take = (name: string) => {
+    const url = library.get(name);
+    if (url && !urls.includes(url) && urls.length < 10) urls.push(url);
+  };
+  take(id);
+  for (let n = 1; n <= 10; n += 1) {
+    const name = `${id}-${n}`;
+    if (!productIds.has(name)) take(name);
+  }
+  return urls;
 }

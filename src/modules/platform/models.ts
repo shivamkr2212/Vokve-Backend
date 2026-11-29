@@ -61,10 +61,23 @@ const mediaAssetSchema = new Schema(
     url: { type: String, required: true },
     /** What it was called when it was chosen. The handle a human has for it. */
     filename: { type: String, required: true },
+    /**
+     * The filename as a sheet is matched against it: lower case, without the
+     * image extension (`Bottle-750.JPG` → `bottle-750`). Unique across the
+     * whole library, so a name in a spreadsheet means exactly one picture
+     * whichever folder it sits in. Unset only on an older row whose name a
+     * newer one already holds — the page lists those so one can be renamed.
+     */
+    nameKey: { type: String },
+    /** The library folder it is filed in, as a path (`shoes/running`); '' is the top. */
+    folder: { type: String, default: '' },
     /** What it is for: `shop`, `food`, `plan`. Narrows the picker. */
     kind: { type: String, required: true },
     contentType: { type: String, required: true },
     bytes: { type: Number, required: true },
+    /** Pixels, read from the header when it landed; null on older rows and unreadable headers. */
+    width: { type: Number, default: null },
+    height: { type: Number, default: null },
     uploadedBy: { type: String, required: true },
   },
   { timestamps: true, collection: 'media_assets' },
@@ -74,4 +87,35 @@ const mediaAssetSchema = new Schema(
 // sheet, so the filename is indexed rather than scanned.
 mediaAssetSchema.index({ filename: 1 });
 mediaAssetSchema.index({ kind: 1, createdAt: -1 });
+mediaAssetSchema.index({ folder: 1, createdAt: -1 });
+// One picture per name. Partial, so older rows written before names were
+// unique (and that share a name) do not stop the index being built.
+mediaAssetSchema.index(
+  { nameKey: 1 },
+  { unique: true, partialFilterExpression: { nameKey: { $type: 'string' } } },
+);
 export const MediaAssetModel = model('MediaAsset', mediaAssetSchema);
+
+/**
+ * The library's folders (RULES R18): how an operator keeps five hundred
+ * product photos findable — `shoes`, `shoes/running`, `diwali-2026`.
+ *
+ * Kept as rows rather than read off the images, so a folder can exist
+ * before anything is put in it. The id is the path. Folders only organise:
+ * a spreadsheet matches on the image's name, never its folder, which is why
+ * names are unique across the whole library.
+ */
+const mediaFolderSchema = new Schema(
+  {
+    /** The path, `shoes/running`. */
+    _id: { type: String, required: true },
+    /** The last part of the path, `running`. */
+    name: { type: String, required: true },
+    /** The path of the folder it sits in; '' for the top of the library. */
+    parent: { type: String, default: '' },
+    createdBy: { type: String, required: true },
+  },
+  { timestamps: true, collection: 'media_folders' },
+);
+mediaFolderSchema.index({ parent: 1, name: 1 });
+export const MediaFolderModel = model('MediaFolder', mediaFolderSchema);

@@ -1,9 +1,11 @@
 import request from 'supertest';
 import { describe, expect, it, beforeEach, afterEach } from 'vitest';
 import { env } from '../src/config/env.js';
-import { setStorageClient } from '../src/lib/storage.js';
-import { MediaAssetModel } from '../src/modules/platform/models.js';
-import { ShopItemModel } from '../src/modules/commerce/models.js';
+import { imageSize, setStorageClient } from '../src/lib/storage.js';
+import { MediaAssetModel, MediaFolderModel } from '../src/modules/platform/models.js';
+import { OrderModel, ShopItemModel } from '../src/modules/commerce/models.js';
+import { PopupModel } from '../src/modules/content/popups.models.js';
+import { resetMediaNamesForTests } from '../src/modules/admin/media.service.js';
 import { app } from './helpers.js';
 
 const adminHeaders = () => ({ 'x-admin-key': 'test-admin-key-test-admin-key' });
@@ -211,5 +213,341 @@ describe('a spreadsheet that names its images', () => {
     expect(response.body.failed).toEqual([]);
     const item = await ShopItemModel.findById('shaker').lean();
     expect(item?.images).toEqual(['https://images.example.com/shaker.png']);
+  });
+});
+
+const PNG_START = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52]);
+const ADMIN = adminHeaders();
+
+describe('one name, one picture', () => {
+  it('refuses a second image with the same name, whatever its case, extension or folder', async () => {
+    const first = await confirm({ key: 'shop/2026-11-29/a.jpg', kind: 'shop', filename: 'Bottle-750.JPG' });
+    expect(first.status).toBe(201);
+    expect(first.body.nameKey).toBe('bottle-750');
+
+    // A sheet saying `bottle-750` could mean either, so the second is refused
+    // and its object taken back out of the bucket.
+    const second = await confirm({ key: 'shop/2026-11-29/b.png', kind: 'shop', filename: 'bottle-750.png', folder: 'other' });
+    expect(second.status).toBe(409);
+    expect(second.body.error.code).toBe('MEDIA_NAME_TAKEN');
+    expect(second.body.error.details.existing.id).toBe(first.body.id);
+    expect(deleted).toContain('shop/2026-11-29/b.png');
+    expect(await MediaAssetModel.countDocuments({})).toBe(1);
+  });
+
+  it('refuses a taken name when signing, before the bytes travel', async () => {
+    await confirm({ key: 'shop/a.jpg', kind: 'shop', filename: 'mat.jpg' });
+    const signed = await request(app)
+      .post('/v1/admin/media/sign')
+      .set(ADMIN)
+      .send({ kind: 'shop', contentType: 'image/jpeg', filename: 'MAT.jpeg' });
+    expect(signed.status).toBe(409);
+    expect(signed.body.error.code).toBe('MEDIA_NAME_TAKEN');
+  });
+
+  it('refuses a rename onto a name another image holds', async () => {
+    await confirm({ key: 'shop/a.jpg', kind: 'shop', filename: 'mat.jpg' });
+    const other = await confirm({ key: 'shop/b.jpg', kind: 'shop', filename: 'IMG_2041.jpg' });
+
+    const clash = await request(app).put(`/v1/admin/media/${other.body.id}`).set(ADMIN).send({ filename: 'Mat.png' });
+    expect(clash.status).toBe(409);
+
+    const fine = await request(app).put(`/v1/admin/media/${other.body.id}`).set(ADMIN).send({ filename: 'mat-blue.jpg' });
+    expect(fine.status).toBe(200);
+    expect(fine.body.nameKey).toBe('mat-blue');
+  });
+
+  it('records the same confirmation twice as one image, and keeps its object', async () => {
+    const once = await confirm({ key: 'shop/a.jpg', kind: 'shop', filename: 'mat.jpg' });
+    const twice = await confirm({ key: 'shop/a.jpg', kind: 'shop', filename: 'mat.jpg' });
+    expect(twice.status).toBe(201);
+    expect(twice.body.id).toBe(once.body.id);
+    expect(deleted).toEqual([]);
+  });
+
+  it('says which of a batch of names are already there', async () => {
+    await confirm({ key: 'shop/a.jpg', kind: 'shop', filename: 'Bottle-750.JPG' });
+    const checked = await request(app)
+      .post('/v1/admin/media/names')
+      .set(ADMIN)
+      .send({ names: ['bottle-750.png', 'new-one.jpg', 'Shoes/BOTTLE-750'] });
+    expect(checked.status).toBe(200);
+    expect(checked.body.taken.map((row: { name: string }) => row.name)).toEqual(['bottle-750.png', 'Shoes/BOTTLE-750']);
+  });
+
+  it('gives older rows that shared a name to the newest, and lists the rest to rename', async () => {
+    // Rows from before names were unique: no nameKey, no folder.
+    await MediaAssetModel.collection.insertMany([
+      { _id: 'med_old', key: 'shop/old.jpg', url: 'https://cdn.vokve.test/shop/old.jpg', filename: 'mat.jpg', kind: 'shop', contentType: 'image/jpeg', bytes: 10, uploadedBy: 't', createdAt: new Date('2026-11-01'), updatedAt: new Date('2026-11-01') } as never,
+      { _id: 'med_new', key: 'shop/new.jpg', url: 'https://cdn.vokve.test/shop/new.jpg', filename: 'Mat.JPG', kind: 'shop', contentType: 'image/jpeg', bytes: 10, uploadedBy: 't', createdAt: new Date('2026-11-20'), updatedAt: new Date('2026-11-20') } as never,
+    ]);
+    resetMediaNamesForTests();
+
+    const tree = await request(app).get('/v1/admin/media/folders').set(ADMIN);
+    expect(tree.body.duplicates).toBe(1);
+    expect(tree.body.top.count).toBe(2);
+    const dupes = await request(app).get('/v1/admin/media').query({ duplicates: 'true' }).set(ADMIN);
+    expect(dupes.body.data.map((row: { id: string }) => row.id)).toEqual(['med_old']);
+    expect((await MediaAssetModel.findById('med_new').lean())?.nameKey).toBe('mat');
+
+    // The sheet keeps meaning the picture it meant before: the newest.
+    const imported = await request(app)
+      .post('/v1/admin/shop/items/import')
+      .set(ADMIN)
+      .send({ rows: [{ line: 2, title: 'Yoga Mat', price: 99900, category: 'gym', images: ['mat'] }], dryRun: false });
+    expect(imported.body.failed).toEqual([]);
+    expect((await ShopItemModel.findById('yoga-mat').lean())?.images).toEqual(['https://cdn.vokve.test/shop/new.jpg']);
+    resetMediaNamesForTests();
+  });
+});
+
+describe('folders', () => {
+  it('files an upload in its folder, making the folders above it', async () => {
+    const saved = await confirm({ key: 'shop/a.jpg', kind: 'shop', filename: 'nike-air.jpg', folder: 'Products/ Running Shoes ' });
+    expect(saved.status).toBe(201);
+    expect(saved.body.folder).toBe('products/running-shoes');
+
+    const tree = await request(app).get('/v1/admin/media/folders').set(ADMIN);
+    expect(tree.status).toBe(200);
+    expect(tree.body.folders).toEqual([
+      { path: 'products', name: 'products', parent: '', count: 0, bytes: 0 },
+      { path: 'products/running-shoes', name: 'running-shoes', parent: 'products', count: 1, bytes: 120_000 },
+    ]);
+    expect(tree.body.total).toEqual({ count: 1, bytes: 120_000 });
+    expect(tree.body.storage).toMatchObject({ configured: true, bucket: 'vokve-test', maxBytes: 5 * 1024 * 1024 });
+
+    const inside = await request(app).get('/v1/admin/media').query({ folder: 'products/running-shoes' }).set(ADMIN);
+    expect(inside.body.total).toBe(1);
+    const top = await request(app).get('/v1/admin/media').query({ folder: '/' }).set(ADMIN);
+    expect(top.body.total).toBe(0);
+  });
+
+  it('makes a folder once, and removes it only when it is empty', async () => {
+    const made = await request(app).post('/v1/admin/media/folders').set(ADMIN).send({ path: 'Diwali 2026' });
+    expect(made.body).toMatchObject({ path: 'diwali-2026', created: true });
+    const again = await request(app).post('/v1/admin/media/folders').set(ADMIN).send({ path: 'diwali-2026' });
+    expect(again.body.created).toBe(false);
+    expect((await request(app).post('/v1/admin/media/folders').set(ADMIN).send({ path: '!!!' })).status).toBe(422);
+
+    await confirm({ key: 'shop/a.jpg', kind: 'shop', filename: 'diya.jpg', folder: 'diwali-2026' });
+    const full = await request(app).post('/v1/admin/media/folders/remove').set(ADMIN).send({ path: 'diwali-2026' });
+    expect(full.status).toBe(409);
+    expect(full.body.error.code).toBe('FOLDER_NOT_EMPTY');
+
+    const id = (await MediaAssetModel.findOne({ filename: 'diya.jpg' }).lean())!._id;
+    const moved = await request(app).post('/v1/admin/media/move').set(ADMIN).send({ ids: [id], folder: 'archive' });
+    expect(moved.body).toEqual({ moved: 1, folder: 'archive' });
+    expect(await MediaFolderModel.exists({ _id: 'archive' })).toBeTruthy();
+
+    const gone = await request(app).post('/v1/admin/media/folders/remove').set(ADMIN).send({ path: 'diwali-2026' });
+    expect(gone.status).toBe(200);
+    expect(await MediaFolderModel.exists({ _id: 'diwali-2026' })).toBeNull();
+  });
+
+  it('deletes several at once and keeps, by name, any still on a product', async () => {
+    const used = await confirm({ key: 'shop/a.jpg', kind: 'shop', filename: 'used.jpg' });
+    const free = await confirm({ key: 'shop/b.jpg', kind: 'shop', filename: 'free.jpg' });
+    await ShopItemModel.create({ _id: 'bottle', title: 'Bottle', price: 49900, category: 'gym', images: [used.body.url] });
+
+    const removed = await request(app).post('/v1/admin/media/remove').set(ADMIN).send({ ids: [used.body.id, free.body.id] });
+    expect(removed.status).toBe(200);
+    expect(removed.body.deleted).toEqual([free.body.id]);
+    expect(removed.body.blocked).toHaveLength(1);
+    expect(removed.body.blocked[0]).toMatchObject({ id: used.body.id, filename: 'used.jpg' });
+    expect(removed.body.blocked[0].reason).toContain('product');
+    expect(deleted).toEqual(['shop/b.jpg']);
+  });
+});
+
+describe('replacing a picture', () => {
+  it('keeps the name, moves every product and pop-up to the new picture, and deletes the old object', async () => {
+    const old = await confirm({ key: 'shop/old.jpg', kind: 'shop', filename: 'bottle.jpg', folder: 'bottles' });
+    await ShopItemModel.create({
+      _id: 'bottle', title: 'Bottle', price: 49900, category: 'gym',
+      imageUrl: old.body.url, images: [old.body.url, 'https://images.example.com/other.jpg'],
+    });
+    await PopupModel.create({ _id: 'pop_1', name: 'Sale', imageUrl: old.body.url });
+
+    head = { ContentLength: 80_000, ContentType: 'image/png' };
+    start = PNG_START;
+    const replaced = await confirm({ key: 'shop/new.png', kind: 'shop', filename: 'IMG_9.png', replace: old.body.id });
+
+    expect(replaced.status).toBe(201);
+    expect(replaced.body).toMatchObject({ id: old.body.id, filename: 'bottle.png', nameKey: 'bottle', folder: 'bottles', replaced: true });
+    expect(replaced.body.url).toBe('https://cdn.vokve.test/shop/new.png');
+    const item = await ShopItemModel.findById('bottle').lean();
+    expect(item?.imageUrl).toBe(replaced.body.url);
+    expect(item?.images).toEqual([replaced.body.url, 'https://images.example.com/other.jpg']);
+    expect(replaced.body.repointed).toMatchObject({ products: 1, popups: 1 });
+    expect((await PopupModel.findById('pop_1').lean())?.imageUrl).toBe(replaced.body.url);
+    expect(deleted).toEqual(['shop/old.jpg']);
+    expect(await MediaAssetModel.countDocuments({})).toBe(1);
+  });
+
+  it('leaves the old object in the bucket while an order shows it as placed', async () => {
+    const old = await confirm({ key: 'shop/old.jpg', kind: 'shop', filename: 'bottle.jpg' });
+    await OrderModel.create({
+      _id: 'ord_1', number: 'VKV1', userId: 'usr_1', status: 'placed', subtotal: 100, total: 100, payable: 100,
+      items: [{ itemId: 'bottle', title: 'Bottle', image: old.body.url, quantity: 1, price: 100 }],
+      addressSnapshot: { name: 'Asha', line1: '1 Road', city: 'Pune', state: 'MH', postalCode: '411001' },
+    });
+
+    const replaced = await confirm({ key: 'shop/new.jpg', kind: 'shop', filename: 'bottle.jpg', replace: old.body.id });
+    expect(replaced.status).toBe(201);
+    expect(deleted).toEqual([]);
+  });
+});
+
+describe('a spreadsheet that names its images, loosely', () => {
+  const importRows = (rows: unknown[], dryRun = false) =>
+    request(app).post('/v1/admin/shop/items/import').set(ADMIN).send({ rows, dryRun });
+
+  it('matches a name without its extension, or with a folder in front', async () => {
+    const saved = await confirm({ key: 'shop/a.jpg', kind: 'shop', filename: 'Bottle-750.JPG', folder: 'bottles' });
+
+    const response = await importRows([
+      { line: 2, title: 'Travel Bottle', price: 49900, category: 'gym', images: ['bottle-750', 'bottles/bottle-750.jpg'] },
+    ]);
+
+    expect(response.body.failed).toEqual([]);
+    const item = await ShopItemModel.findById('travel-bottle').lean();
+    expect(item?.images).toEqual([saved.body.url, saved.body.url]);
+    // The cover goes to the single-photo field too, as the product form does.
+    expect(item?.imageUrl).toBe(saved.body.url);
+  });
+
+  it('gives a row with no image column the photos named after its ID, in order', async () => {
+    const cover = await confirm({ key: 'shop/1.jpg', kind: 'shop', filename: 'travel-bottle.jpg' });
+    const second = await confirm({ key: 'shop/2.jpg', kind: 'shop', filename: 'Travel-Bottle-2.JPG', folder: 'bottles' });
+    const third = await confirm({ key: 'shop/3.jpg', kind: 'shop', filename: 'travel-bottle-3.jpg' });
+
+    const checked = await importRows([{ line: 2, title: 'Travel Bottle', price: 49900, category: 'gym' }], true);
+    expect(checked.body).toMatchObject({ created: 1, imagesById: 1, failed: [] });
+
+    const written = await importRows([{ line: 2, title: 'Travel Bottle', price: 49900, category: 'gym' }]);
+    expect(written.body.imagesById).toBe(1);
+    const item = await ShopItemModel.findById('travel-bottle').lean();
+    expect(item?.images).toEqual([cover.body.url, second.body.url, third.body.url]);
+    expect(item?.imageUrl).toBe(cover.body.url);
+  });
+
+  it('does not take another product’s photo as a numbered one', async () => {
+    const bottle = await confirm({ key: 'shop/1.jpg', kind: 'shop', filename: 'bottle.jpg' });
+    const bottleTwo = await confirm({ key: 'shop/2.jpg', kind: 'shop', filename: 'bottle-2.jpg' });
+
+    await importRows([
+      { line: 2, id: 'bottle', title: 'Bottle', price: 49900, category: 'gym' },
+      { line: 3, id: 'bottle-2', title: 'Bottle Two', price: 59900, category: 'gym' },
+    ]);
+
+    expect((await ShopItemModel.findById('bottle').lean())?.images).toEqual([bottle.body.url]);
+    expect((await ShopItemModel.findById('bottle-2').lean())?.images).toEqual([bottleTwo.body.url]);
+  });
+
+  it('never swaps the photos a product already has for a blank cell', async () => {
+    await confirm({ key: 'shop/1.jpg', kind: 'shop', filename: 'bottle.jpg' });
+    await ShopItemModel.create({ _id: 'bottle', title: 'Bottle', price: 49900, category: 'gym', images: ['https://images.example.com/chosen.jpg'] });
+
+    const written = await importRows([{ line: 2, id: 'bottle', title: 'Bottle', price: 44900, category: 'gym' }]);
+
+    expect(written.body).toMatchObject({ updated: 1, imagesById: 0 });
+    expect((await ShopItemModel.findById('bottle').lean())?.images).toEqual(['https://images.example.com/chosen.jpg']);
+  });
+});
+
+/** A PNG's first bytes, saying it is `width` × `height`. */
+const pngOf = (width: number, height: number) => {
+  const head = Buffer.alloc(33);
+  PNG_START.copy(head, 0, 0, 8);
+  head.writeUInt32BE(13, 8);
+  head.write('IHDR', 12, 'ascii');
+  head.writeUInt32BE(width, 16);
+  head.writeUInt32BE(height, 20);
+  return head;
+};
+
+/** A JPEG with an APP0 block before its frame header, as cameras write them. */
+const jpegOf = (width: number, height: number) => {
+  const app0 = Buffer.from([0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00]);
+  const sof = Buffer.alloc(19);
+  sof.writeUInt16BE(0xffc0, 0);
+  sof.writeUInt16BE(17, 2);
+  sof[4] = 8;
+  sof.writeUInt16BE(height, 5);
+  sof.writeUInt16BE(width, 7);
+  return Buffer.concat([Buffer.from([0xff, 0xd8]), app0, sof]);
+};
+
+/** An extended WebP header. */
+const webpOf = (width: number, height: number) => {
+  const head = Buffer.alloc(30);
+  head.write('RIFF', 0, 'ascii');
+  head.writeUInt32LE(1000, 4);
+  head.write('WEBP', 8, 'ascii');
+  head.write('VP8X', 12, 'ascii');
+  head.writeUInt32LE(10, 16);
+  head.writeUIntLE(width - 1, 24, 3);
+  head.writeUIntLE(height - 1, 27, 3);
+  return head;
+};
+
+describe('the size a picture has to be', () => {
+  it('reads the size from a PNG, a JPEG and a WebP header', () => {
+    expect(imageSize(pngOf(1080, 1080))).toEqual({ width: 1080, height: 1080 });
+    expect(imageSize(jpegOf(1200, 800))).toEqual({ width: 1200, height: 800 });
+    expect(imageSize(webpOf(640, 480))).toEqual({ width: 640, height: 480 });
+    expect(imageSize(JPEG_START)).toBeNull();
+  });
+
+  const upload = (kind: string, key: string, header: Buffer, type = 'image/png') => {
+    head = { ContentLength: 90_000, ContentType: type };
+    start = header;
+    return confirm({ key, kind, filename: `${key.split('/').pop()}` });
+  };
+
+  it('takes a square product photo and keeps its size', async () => {
+    const saved = await upload('shop', 'shop/a.png', pngOf(1080, 1080));
+    expect(saved.status).toBe(201);
+    expect(saved.body).toMatchObject({ width: 1080, height: 1080 });
+  });
+
+  it('refuses a product photo that is not square, and takes it back out of the bucket', async () => {
+    const refused = await upload('shop', 'shop/wide.jpg', jpegOf(1200, 800), 'image/jpeg');
+    expect(refused.status).toBe(422);
+    expect(refused.body.error.details.file).toContain('1200 × 800');
+    expect(refused.body.error.details.file).toContain('square');
+    expect(deleted).toContain('shop/wide.jpg');
+    expect(await MediaAssetModel.countDocuments({})).toBe(0);
+  });
+
+  it('refuses a product photo too small to look sharp', async () => {
+    const refused = await upload('shop', 'shop/tiny.png', pngOf(500, 500));
+    expect(refused.status).toBe(422);
+    expect(refused.body.error.details.file).toContain('at least 600 × 600');
+  });
+
+  it('holds food photos to their own rule: square, from 300 × 300', async () => {
+    expect((await upload('food', 'food/dal.png', pngOf(300, 300))).status).toBe(201);
+    expect((await upload('food', 'food/roti.webp', webpOf(800, 1000), 'image/webp')).status).toBe(422);
+  });
+
+  it('leaves pop-up pictures to their own shapes', async () => {
+    expect((await upload('promo', 'promo/banner.png', pngOf(1080, 1350))).status).toBe(201);
+  });
+
+  it('takes a picture whose size cannot be read rather than refusing it', async () => {
+    // A JPEG whose frame header is past the bytes read: the shelf would
+    // rather have the photo than lose it to a parser.
+    expect((await upload('shop', 'shop/odd.jpg', JPEG_START, 'image/jpeg')).status).toBe(201);
+  });
+
+  it('refuses a replacement of the wrong shape, and leaves the old picture where it was', async () => {
+    const old = await upload('shop', 'shop/old.png', pngOf(1080, 1080));
+    head = { ContentLength: 90_000, ContentType: 'image/png' };
+    start = pngOf(1600, 900);
+    const refused = await confirm({ key: 'shop/new.png', kind: 'shop', filename: 'x.png', replace: old.body.id });
+    expect(refused.status).toBe(422);
+    expect((await MediaAssetModel.findById(old.body.id).lean())?.url).toBe(old.body.url);
+    expect(deleted).toEqual(['shop/new.png']);
   });
 });

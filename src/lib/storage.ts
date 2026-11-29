@@ -51,6 +51,64 @@ export function sniffImage(buffer: Buffer): ImageType | null {
   return null;
 }
 
+/**
+ * A picture's width and height, read from its header — no decoding, and
+ * from the first bytes only: a JPEG's frame header sits after its EXIF and
+ * colour-profile blocks, which is why `readObjectStart` is asked for more
+ * than the sniff needs. Null where the header is not reached or not
+ * understood; the caller decides what an unknown size means.
+ *
+ * These are the stored pixels. A phone photo may carry an EXIF rotation, so
+ * a portrait shot can read 4000 × 3000 here — which changes nothing the
+ * library checks (a square is square either way round).
+ */
+export function imageSize(buffer: Buffer): { width: number; height: number } | null {
+  const type = sniffImage(buffer);
+  if (type === 'image/png') {
+    if (buffer.length < 24) return null;
+    return { width: buffer.readUInt32BE(16), height: buffer.readUInt32BE(20) };
+  }
+  if (type === 'image/webp') {
+    const chunk = buffer.subarray(12, 16).toString('ascii');
+    if (chunk === 'VP8X' && buffer.length >= 30) {
+      return { width: buffer.readUIntLE(24, 3) + 1, height: buffer.readUIntLE(27, 3) + 1 };
+    }
+    if (chunk === 'VP8 ' && buffer.length >= 30) {
+      return { width: buffer.readUInt16LE(26) & 0x3fff, height: buffer.readUInt16LE(28) & 0x3fff };
+    }
+    if (chunk === 'VP8L' && buffer.length >= 25) {
+      const bits = buffer.readUInt32LE(21);
+      return { width: (bits & 0x3fff) + 1, height: ((bits >> 14) & 0x3fff) + 1 };
+    }
+    return null;
+  }
+  if (type === 'image/jpeg') {
+    let at = 2;
+    while (at + 9 < buffer.length) {
+      if (buffer[at] !== 0xff) return null;
+      const marker = buffer[at + 1];
+      // Fill bytes, and the markers that carry no length.
+      if (marker === 0xff) {
+        at += 1;
+        continue;
+      }
+      if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+        at += 2;
+        continue;
+      }
+      const length = buffer.readUInt16BE(at + 2);
+      // Any start-of-frame but DHT (C4), JPG (C8) and DAC (CC).
+      if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+        return { width: buffer.readUInt16BE(at + 7), height: buffer.readUInt16BE(at + 5) };
+      }
+      if (marker === 0xda || marker === 0xd9) return null;
+      at += 2 + length;
+    }
+    return null;
+  }
+  return null;
+}
+
 /** The most one catalogue image may weigh. A product photo is not a RAW file. */
 export const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 

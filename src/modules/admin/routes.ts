@@ -171,12 +171,22 @@ import {
 import {
   confirmUploadBody,
   confirmMediaUpload,
+  createMediaFolder,
   deleteMedia,
+  folderBody,
   listMedia,
+  mediaFolders,
   mediaPatch,
   mediaQuery,
+  moveBody,
+  moveMedia,
+  namesBody,
+  removeManyBody,
+  removeMediaFolder,
+  removeMediaMany,
   signUploadBody,
   signMediaUpload,
+  takenMediaNames,
   updateMedia,
 } from './media.service.js';
 import {
@@ -743,6 +753,36 @@ adminUsersRouter.post('/admin/media', validate('body', confirmUploadBody), async
 /** The library, newest first, searched by the filename it was chosen under. */
 adminUsersRouter.get('/admin/media', validate('query', mediaQuery), async (req, res) => {
   res.json(await listMedia(req.query as unknown as z.infer<typeof mediaQuery>));
+});
+
+/** Every folder of the library with what is in it, and the bucket's totals. */
+adminUsersRouter.get('/admin/media/folders', async (_req, res) => {
+  res.json(await mediaFolders());
+});
+
+/** Makes a folder, and any above it that are missing. */
+adminUsersRouter.post('/admin/media/folders', validate('body', folderBody), async (req, res) => {
+  res.json(await createMediaFolder(req.ctx.adminActor!, req.body));
+});
+
+/** Removes a folder — only an empty one. */
+adminUsersRouter.post('/admin/media/folders/remove', validate('body', folderBody), async (req, res) => {
+  res.json(await removeMediaFolder(req.ctx.adminActor!, req.body));
+});
+
+/** Which of these names the library already holds, asked before a batch goes up. */
+adminUsersRouter.post('/admin/media/names', validate('body', namesBody), async (req, res) => {
+  res.json(await takenMediaNames(req.body));
+});
+
+/** Files several images in another folder. Names and addresses stay. */
+adminUsersRouter.post('/admin/media/move', validate('body', moveBody), async (req, res) => {
+  res.json(await moveMedia(req.ctx.adminActor!, req.body));
+});
+
+/** Deletes several; any still shown somewhere is kept and named. */
+adminUsersRouter.post('/admin/media/remove', validate('body', removeManyBody), async (req, res) => {
+  res.json(await removeMediaMany(req.ctx.adminActor!, req.body));
 });
 
 /** Renames it, or moves it to another shelf of the library. The URL never changes. */
