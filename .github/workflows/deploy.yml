@@ -23,7 +23,7 @@ jobs:
           script: |
             export NVM_DIR="$HOME/.nvm"
             . "$NVM_DIR/nvm.sh"
-            cd ~/app
+            cd ~/var/www/Vokve-Backend
             git fetch origin main
             git reset --hard origin/main
             npm ci
