@@ -21,9 +21,7 @@ jobs:
           key: ${{ secrets.EC2_SSH_KEY }}
           script_stop: true
           script: |
-            export NVM_DIR="$HOME/.nvm"
-            . "$NVM_DIR/nvm.sh"
-            cd ~/var/www/Vokve-Backend
+            cd /var/www/Vokve-Backend
             git fetch origin main
             git reset --hard origin/main
             npm ci
