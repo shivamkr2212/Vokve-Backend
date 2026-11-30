@@ -3,6 +3,7 @@ import { plannedMealSchema, type PlannedMeal } from '../../contracts/index.js';
 import { getConfig } from '../../config/remote.js';
 import { Errors } from '../../lib/errors.js';
 import { newId } from '../../lib/ids.js';
+import { mediaByName, nameKeyOf } from '../admin/media.service.js';
 import { pageFields } from '../admin/paging.js';
 import { AuditLogModel } from '../platform/models.js';
 import { DIET_TYPES, DietPlanModel, FoodEntryModel, FoodItemModel, MEAL_PLANS, NUTRITION_GOALS, NutritionProfileModel } from './models.js';
@@ -619,6 +620,12 @@ export async function adminUpdateFood(actor: string, foodId: string, patch: Part
  *
  * `dryRun` answers the same thing without writing: what the panel shows
  * before anybody presses the button.
+ *
+ * A photo travels as a **name**, the same as a product's (RULES R18): the
+ * name of a picture uploaded under Images, matched without case, folder or
+ * extension, or a full URL. A name that matches nothing stops that row, so
+ * the dry run says which picture is missing instead of the food landing
+ * without it. No name leaves the photo the food already has.
  */
 export interface AdminFoodImportRow extends AdminFoodInput {
   /** The sheet's own row number, so a refusal can name the line to fix. */
@@ -643,6 +650,9 @@ export async function adminImportFoods(
   const dryRun = options.dryRun === true;
   const existing = await FoodItemModel.find({ ownerUserId: null }, { name: 1 }).lean<{ _id: string; name: string }[]>();
   const idOfName = new Map(existing.map(row => [row.name.trim().toLowerCase(), row._id]));
+  // One read of the image library for the whole sheet, and none for a sheet
+  // that names no pictures — most food sheets are figures and nothing else.
+  const library = rows.some(row => (row.imageUrl ?? '').trim() !== '') ? await mediaByName() : new Map<string, string>();
 
   const failed: AdminFoodImportResult['failed'] = [];
   const data: AdminFood[] = [];
@@ -665,10 +675,22 @@ export async function adminImportFoods(
     if (seen.has(key)) duplicates += 1;
     seen.add(key);
 
+    const named = (row.imageUrl ?? '').trim();
+    const imageUrl = named === '' ? undefined : /^https?:\/\//i.test(named) ? named : library.get(nameKeyOf(named));
+    if (named !== '' && imageUrl === undefined) {
+      failed.push({
+        line: row.line ?? null,
+        name,
+        reason: `No uploaded image called ${named}. Upload it in Images first (the name has to match; the .jpg may be left off), or put a full URL in the column.`,
+      });
+      continue;
+    }
+
     const input: AdminFoodInput = {
       name,
       portion: row.portion,
       emoji: row.emoji,
+      ...(imageUrl === undefined ? {} : { imageUrl }),
       calories: row.calories,
       proteinG: row.proteinG,
       carbsG: row.carbsG,

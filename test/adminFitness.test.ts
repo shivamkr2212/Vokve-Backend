@@ -8,6 +8,7 @@ import {
 } from '../src/modules/challenges/models.js';
 import { DietPlanModel, FoodItemModel, NutritionProfileModel } from '../src/modules/nutrition/models.js';
 import { ExerciseModel, WorkoutTemplateModel } from '../src/modules/training/models.js';
+import { MediaAssetModel } from '../src/modules/platform/models.js';
 import { seed } from '../src/seed/seed.js';
 import { app, authed, signUpAndRegister } from './helpers.js';
 
@@ -260,6 +261,43 @@ describe('admin: importing the food library from a sheet (RULES N8)', () => {
       .set(ADMIN)
       .send({ rows: [{ line: 9, name: '   ', portion: '1', calories: 10 }] });
     expect(empty.status).toBe(422);
+  });
+
+  it('takes a photo the sheet names, from the image library or a URL, and stops a row whose photo was never uploaded', async () => {
+    await seed();
+    await MediaAssetModel.collection.insertOne({
+      _id: 'med_poha', key: 'food/poha.jpg', url: 'https://cdn.vokve.test/food/poha.jpg', filename: 'Poha.JPG', nameKey: 'poha',
+      folder: 'foods', kind: 'food', contentType: 'image/jpeg', bytes: 10, width: 800, height: 800, uploadedBy: 't',
+      createdAt: new Date(), updatedAt: new Date(),
+    } as never);
+    const sheet = [
+      // Matched the way the library keeps names: no case, no folder, no extension.
+      { line: 2, name: 'Poha', portion: '1 plate', calories: 250, imageUrl: 'foods/POHA.jpg' },
+      { line: 3, name: 'Idli', portion: '2 pieces', calories: 130, imageUrl: 'https://img.example.test/idli.jpg' },
+      { line: 4, name: 'Upma', portion: '1 bowl', calories: 220, imageUrl: 'upma.jpg' },
+    ];
+
+    const dry = await request(app).post('/v1/admin/foods/import').set(ADMIN).send({ rows: sheet, dryRun: true });
+    expect(dry.body).toMatchObject({ created: 2, updated: 0 });
+    expect(dry.body.failed).toHaveLength(1);
+    expect(dry.body.failed[0]).toMatchObject({ line: 4, name: 'Upma' });
+    // The missing name is in the reason, so the operator knows which picture to upload.
+    expect(dry.body.failed[0].reason).toContain('upma.jpg');
+
+    const written = await request(app).post('/v1/admin/foods/import').set(ADMIN).send({ rows: sheet });
+    expect(written.body).toMatchObject({ created: 2, updated: 0 });
+    expect((await FoodItemModel.findOne({ ownerUserId: null, name: 'Poha' }).lean())?.imageUrl).toBe('https://cdn.vokve.test/food/poha.jpg');
+    expect((await FoodItemModel.findOne({ ownerUserId: null, name: 'Idli' }).lean())?.imageUrl).toBe('https://img.example.test/idli.jpg');
+    expect(await FoodItemModel.countDocuments({ ownerUserId: null, name: 'Upma' })).toBe(0);
+
+    // A later sheet with no photo in the row corrects the figures and keeps the picture.
+    const again = await request(app)
+      .post('/v1/admin/foods/import')
+      .set(ADMIN)
+      .send({ rows: [{ line: 2, name: 'Poha', portion: '1 plate', calories: 260 }] });
+    expect(again.body).toMatchObject({ updated: 1, failed: [] });
+    const poha = await FoodItemModel.findOne({ ownerUserId: null, name: 'Poha' }).lean();
+    expect(poha).toMatchObject({ calories: 260, imageUrl: 'https://cdn.vokve.test/food/poha.jpg' });
   });
 
   it('deletes a food outright, and leaves what members ate alone', async () => {
