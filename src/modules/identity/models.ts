@@ -107,7 +107,24 @@ const refreshTokenSchema = new Schema(
     tokenHash: { type: String, required: true },
     expiresAt: { type: Date, required: true },
     supersededBy: { type: String, default: null },
+    /**
+     * When `supersededBy` was last pointed somewhere — where the 30 s grace
+     * is counted from (RULES Z1). Its own field rather than `updatedAt`,
+     * which any later write to the row (a device binding) would move. Null
+     * on rows from before it was recorded, which fall back to `updatedAt`.
+     */
+    supersededAt: { type: Date, default: null },
     revokedAt: { type: Date, default: null },
+    /**
+     * Why a row was taken out of use, where that changes what presenting it
+     * again means (RULES Z1). `replaced`: it was issued, never used, and
+     * replaced because its predecessor came back — the answer carrying it
+     * was lost — so whoever presents it later is a second holder of the
+     * session. `reuse`: its session was ended because a token was presented
+     * twice. Null for every other revocation (sign-out, a removed device, a
+     * password change, …), which simply refuses.
+     */
+    revokedReason: { type: String, enum: ['replaced', 'reuse', null], default: null },
     /**
      * How the session began — `password`, `otp`, `google`, `apple`, `facebook` — carried
      * across every rotation, so Apple withdrawing consent can end exactly

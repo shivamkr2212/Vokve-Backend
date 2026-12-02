@@ -738,24 +738,99 @@ async function sessionMethodOn(userId: string, deviceId: string | undefined): Pr
   return live?.method ?? null;
 }
 
+/** How long a replaced refresh token is still answered as a retry (RULES Z1). */
+const REFRESH_GRACE_MS = 30_000;
+
+/** Whether a replaced row is still inside its grace window. */
+function inRefreshGrace(row: { supersededAt?: Date | null; updatedAt?: Date | null }): boolean {
+  const from = row.supersededAt ?? row.updatedAt;
+  return Date.now() <= (from?.getTime() ?? 0) + REFRESH_GRACE_MS;
+}
+
 /**
- * Rotation with a grace window (RULES Z1): the old token is marked superseded
- * rather than deleted, and is honoured for 30 s so a request that raced the
- * refresh can still replay. A token presented from a different device than
- * the one it was bound to is treated as theft (RULES DV7).
+ * A refresh token presented twice: two parties hold this session, and the
+ * server cannot tell which one is the member. Every token of the session on
+ * that device ends — the member signs in again, and whoever copied it is out
+ * (RFC 9700 §4.14.2, RULES Z1).
+ */
+async function endSessionOnReuse(row: { userId: string; deviceId?: string | null }, meta: Meta): Promise<never> {
+  const ended = await RefreshTokenModel.updateMany(
+    { userId: row.userId, deviceId: row.deviceId ?? null, revokedAt: null },
+    { $set: { revokedAt: new Date(), revokedReason: 'reuse' } },
+  );
+  if (ended.modifiedCount > 0) {
+    await AuditLogModel.create({ actorType: 'system', action: 'session.refresh_reuse', subjectType: 'user', subjectId: row.userId, deviceId: meta.deviceId, before: { boundTo: row.deviceId ?? null, tokens: ended.modifiedCount } });
+  }
+  throw Errors.unauthorized();
+}
+
+/**
+ * Rotation, as the professional identity servers do it (RULES Z1).
+ *
+ * Every refresh retires the token it was given and answers with a new one.
+ * The retired token is not deleted: it points at its successor, and what
+ * presenting it again means depends on that successor.
+ *
+ * - **Within 30 s** it is answered again — a request that raced the
+ *   refresh, or the app asking again after its first answer was lost.
+ * - **Later, with its successor never used**, it is answered again too, and
+ *   the unused successor is retired (`revokedReason: 'replaced'`). This is
+ *   the answer that never arrived — the phone went into a tunnel, or the app
+ *   was put away mid-refresh — and the only token the member has is the old
+ *   one. Ending the session for it signed people out for their network.
+ *   Only from the device the session is bound to.
+ * - **Later, with its successor used**, two parties hold the session:
+ *   every token of it on that device ends.
+ * - **A successor retired as `replaced`, presented** — somebody received it
+ *   after all, so the token that replaced it has a second holder: the
+ *   session ends the same way. This is what keeps the leniency above from
+ *   being a way round theft detection: a copied token can win one refresh,
+ *   and the member's next refresh ends both.
+ *
+ * A token presented from a different device than the one it was bound to is
+ * treated as theft (RULES DV7).
  */
 export async function refreshSession(refreshToken: string, meta: Meta) {
   const hash = hashToken(refreshToken);
   const row = await RefreshTokenModel.findOne({ tokenHash: hash });
   if (!row || row.expiresAt < new Date()) throw Errors.unauthorized();
-  if (row.revokedAt) throw Errors.unauthorized();
-  if (row.supersededBy) {
-    const graceUntil = (row.updatedAt?.getTime() ?? 0) + 30_000;
-    if (Date.now() > graceUntil) {
-      // Reuse after grace: revoke the whole family.
-      await RefreshTokenModel.updateMany({ userId: row.userId, deviceId: row.deviceId }, { $set: { revokedAt: new Date() } });
-      throw Errors.unauthorized();
+  if (row.revokedAt) {
+    if (row.revokedReason === 'replaced') await endSessionOnReuse(row, meta);
+    throw Errors.unauthorized();
+  }
+
+  // Whether this answer moves the row's grace window: a first rotation and
+  // a recovery do, a repeat inside the window does not (or a token presented
+  // every 29 s would be answered for ever).
+  let opensGrace = !row.supersededBy;
+  if (row.supersededBy && !inRefreshGrace(row)) {
+    const successor = await RefreshTokenModel.findById(row.supersededBy);
+    const sameDevice = !row.deviceId || row.deviceId === meta.deviceId;
+    let answered = false;
+    if (successor && sameDevice && !successor.supersededBy && successor.expiresAt > new Date()) {
+      if (!successor.revokedAt) {
+        // Conditional, so a successor used this very moment is not retired
+        // from under its holder.
+        const retired = await RefreshTokenModel.updateOne(
+          { _id: successor._id, revokedAt: null, supersededBy: null },
+          { $set: { revokedAt: new Date(), revokedReason: 'replaced' } },
+        );
+        answered = retired.modifiedCount === 1;
+        if (answered) {
+          opensGrace = true;
+          await AuditLogModel.create({ actorType: 'system', action: 'session.refresh_recovered', subjectType: 'user', subjectId: row.userId, deviceId: meta.deviceId, before: { replaced: successor._id.toString() } });
+        }
+      }
+      if (!answered) {
+        // Retired a moment ago by a recovery of this same token: this
+        // request is that recovery's retry, racing it — answered like any
+        // repeat inside the window.
+        const now = await RefreshTokenModel.findById(successor._id, { revokedAt: 1, revokedReason: 1, supersededBy: 1 }).lean();
+        answered = now?.revokedReason === 'replaced' && !now.supersededBy && !!now.revokedAt
+          && Date.now() - now.revokedAt.getTime() <= REFRESH_GRACE_MS;
+      }
     }
+    if (!answered) await endSessionOnReuse(row, meta);
   }
   // A token bound to a device is answered only for that device. A refresh
   // naming no device at all used to skip the check, so a token lifted off a
@@ -784,9 +859,12 @@ export async function refreshSession(refreshToken: string, meta: Meta) {
     method: row.method ?? null,
     authAt,
   });
-  if (!row.supersededBy) {
-    await RefreshTokenModel.updateOne({ _id: row._id }, { $set: { supersededBy: created._id.toString() } });
-  }
+  // Always at the newest answer: a recovery later asks whether *that* one
+  // was ever used, and the one a lost answer carried was abandoned.
+  await RefreshTokenModel.updateOne(
+    { _id: row._id },
+    { $set: { supersededBy: created._id.toString(), ...(opensGrace ? { supersededAt: new Date() } : {}) } },
+  );
   return { accessToken: access.token, refreshToken: next.token, expiresAt: access.expiresAt };
 }
 
