@@ -7,7 +7,7 @@ import { env } from '../../config/env.js';
 import { SupportFaqModel } from '../account/models.js';
 import { AuditLogModel } from '../platform/models.js';
 import { SITE_DOCUMENT_DEFAULTS } from './defaults/index.js';
-import { SiteDocumentModel, SiteEnquiryModel, SitePageModel, SiteRevisionModel } from './models.js';
+import { SiteDocumentModel, SiteEnquiryModel, SitePageModel, SiteRevisionModel, SiteWaitlistModel } from './models.js';
 import {
   RESERVED_SLUGS,
   SITE_PAGE_KEYS,
@@ -18,6 +18,7 @@ import {
   loadPage,
   tokenGuide,
   unknownTokens,
+  upgradeSaved,
   type LoadedDocument,
   type SitePageKey,
 } from './service.js';
@@ -129,10 +130,11 @@ async function audit(actor: string, action: string, subjectId: string, after: Re
 // ─── Overview ──────────────────────────────────────────────────────────────
 
 export async function siteOverview() {
-  const [pages, docs, byStatus] = await Promise.all([
+  const [pages, docs, byStatus, waitlist] = await Promise.all([
     Promise.all(SITE_PAGE_KEYS.map(async key => ({ key, loaded: await loadPage(key) }))),
     loadDocuments(),
     SiteEnquiryModel.aggregate<{ _id: string; count: number }>([{ $group: { _id: '$status', count: { $sum: 1 } } }]),
+    SiteWaitlistModel.countDocuments(),
   ]);
   const config = pages.find(page => page.key === 'config')!.loaded.content as { seo: { siteUrl: string } };
   const counts = Object.fromEntries(byStatus.map(row => [row._id, row.count]));
@@ -152,6 +154,7 @@ export async function siteOverview() {
       updatedBy: loaded.updatedBy,
     })),
     documents: docs.map(documentRow),
+    waitlist: { total: waitlist },
     enquiries: {
       new: counts.new ?? 0,
       open: counts.open ?? 0,
@@ -232,7 +235,8 @@ export const pageSaveBody = z
 
 export async function savePage(actor: string, key: SitePageKey, body: z.infer<typeof pageSaveBody>, action: 'saved' | 'restored' = 'saved') {
   const spec = SITE_PAGES[key];
-  const content = await validateContent(spec.schema, body.content);
+  // A panel opened before a new home section shipped sends a layout without it.
+  const content = await validateContent(spec.schema, upgradeSaved(key, body.content, { keepFaults: true }));
   const current = await loadPage(key);
   if (current.revision !== body.revision) throw conflict(current.revision, current.updatedBy, current.updatedAt);
 

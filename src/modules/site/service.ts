@@ -1,8 +1,10 @@
+import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { getConfig } from '../../config/remote.js';
 import {
   HOME_SECTION_ANCHORS,
   homeAnchorOf,
+  normaliseHomeLayout,
   aboutEditSchema,
   aboutPageSchema,
   contactEditSchema,
@@ -23,14 +25,21 @@ import {
   siteConfigEditSchema,
   siteConfigSchema,
   siteDocumentEditSchema,
+  comingSoonEditSchema,
+  comingSoonPageSchema,
+  siteBannersEditSchema,
+  siteFestiveEditSchema,
+  siteSeasonalSchema,
+  type SiteBannersEdit,
   type SiteDocumentEdit,
+  type SiteFestiveEdit,
 } from '../../contracts/site.js';
-import { localDayOf } from '../../lib/dates.js';
+import { addDays, localDayOf, localMidnightUtc } from '../../lib/dates.js';
 import { logger } from '../../lib/logger.js';
 import { SupportFaqModel } from '../account/models.js';
 import { ChallengeDefinitionModel } from '../challenges/models.js';
 import { SITE_DEFAULTS_WRITTEN_AT, SITE_DOCUMENT_DEFAULTS, SITE_PAGE_DEFAULTS } from './defaults/index.js';
-import { SiteDocumentModel, SitePageModel } from './models.js';
+import { SiteDocumentModel, SitePageModel, SiteWaitlistModel } from './models.js';
 
 /**
  * The public website's content (RULES P22): what is stored, what ships, and
@@ -46,7 +55,9 @@ import { SiteDocumentModel, SitePageModel } from './models.js';
 
 // ─── The pages ─────────────────────────────────────────────────────────────
 
-export const SITE_PAGE_KEYS = ['config', 'home', 'about', 'faq', 'contact', 'legal', 'deletion', 'licenses', 'invite'] as const;
+export const SITE_PAGE_KEYS = [
+  'config', 'home', 'comingSoon', 'festive', 'banners', 'about', 'faq', 'contact', 'legal', 'deletion', 'licenses', 'invite',
+] as const;
 export type SitePageKey = (typeof SITE_PAGE_KEYS)[number];
 
 export interface SitePageSpec {
@@ -74,6 +85,27 @@ export const SITE_PAGES: Record<SitePageKey, SitePageSpec> = {
     // The frame drops its menu links to a section the home page switches off.
     tags: ['site:home', 'site:config'],
     schema: homeEditSchema,
+  },
+  comingSoon: {
+    label: 'Coming soon',
+    path: '/coming-soon',
+    caption: 'The app’s launch: the countdown, the waitlist form, the features on the way — and the short version on Home.',
+    tags: ['site:coming-soon'],
+    schema: comingSoonEditSchema,
+  },
+  festive: {
+    label: 'Festive looks',
+    path: null,
+    caption: 'New Year, Holi, Eid, Diwali and the rest: which look the site wears on which days, and the greeting it shows.',
+    tags: ['site:seasonal'],
+    schema: siteFestiveEditSchema,
+  },
+  banners: {
+    label: 'Banners',
+    path: null,
+    caption: 'The strip above the header, cards on Home and the corner popup — with dates, countdowns and festivals.',
+    tags: ['site:seasonal'],
+    schema: siteBannersEditSchema,
   },
   about: {
     label: 'About',
@@ -157,6 +189,19 @@ export interface LoadedContent<T = Record<string, unknown>> {
   invalid: string | null;
 }
 
+/**
+ * A saved copy brought up to this build before it is checked: what a later
+ * build added in a way merging cannot (a new home section inside the saved
+ * list of sections) is put in, so an old save keeps working.
+ */
+export function upgradeSaved(key: SitePageKey, content: unknown, { keepFaults = false } = {}): unknown {
+  if (key === 'home' && content && typeof content === 'object' && 'layout' in content) {
+    const layout = normaliseHomeLayout((content as { layout: unknown }).layout, { keepFaults });
+    return { ...(content as Record<string, unknown>), layout };
+  }
+  return content;
+}
+
 export async function loadPage(key: SitePageKey): Promise<LoadedContent> {
   const spec = SITE_PAGES[key];
   const shipped = spec.schema.parse(SITE_PAGE_DEFAULTS[key]) as Record<string, unknown>;
@@ -164,7 +209,7 @@ export async function loadPage(key: SitePageKey): Promise<LoadedContent> {
   if (!row) {
     return { content: shipped, revision: 0, isDefault: true, updatedAt: new Date(SITE_DEFAULTS_WRITTEN_AT), updatedBy: null, invalid: null };
   }
-  const parsed = spec.schema.safeParse(mergeOver(SITE_PAGE_DEFAULTS[key], row.content));
+  const parsed = spec.schema.safeParse(upgradeSaved(key, mergeOver(SITE_PAGE_DEFAULTS[key], row.content)));
   const updatedAt = (row as { updatedAt?: Date }).updatedAt ?? new Date();
   if (!parsed.success) {
     const invalid = z.prettifyError(parsed.error);
@@ -195,6 +240,7 @@ export const RESERVED_SLUGS = new Set([
   'about', 'faq', 'contact', 'legal', 'licenses', 'delete-account', 'r', 'api', 'icon', 'apple-icon',
   'opengraph-image', 'sitemap', 'sitemap.xml', 'robots', 'robots.txt', 'manifest', 'manifest.webmanifest',
   'index', 'home', 'not-found', 'error', 'favicon.ico', 'static', 'public', 'assets', 'admin', 'login', 'app',
+  'coming-soon', 'waitlist',
 ]);
 
 export interface LoadedDocument extends LoadedContent<SiteDocumentEdit> {
@@ -565,10 +611,125 @@ async function servedLegalIndex() {
   return legalIndexSchema.parse({ seo: edit.seo, hero: edit.hero, documents: [...listed, ...extra] });
 }
 
+// ─── Festive looks, banners, the launch ────────────────────────────────────
+
+/** A banner's words, boiled down: a visitor who closed it sees it again once they change. */
+function fingerprint(banner: SiteBannersEdit['banners'][number]): string {
+  const words = JSON.stringify([banner.badge, banner.title, banner.text, banner.link, banner.image, banner.countdownTo]);
+  return createHash('sha256').update(words).digest('hex').slice(0, 8);
+}
+
+/**
+ * What the site wears right now: the festive look (from "Show a look right
+ * now", else the first calendar entry whose days include today, India
+ * time), the banners that are on — the first bar and the first popup, every
+ * home card — and when any of that next changes by itself, so the website
+ * can re-read at that moment instead of up to an hour late.
+ */
+export async function serveSeasonal(now = new Date()) {
+  const [festivePage, bannersPage, config, tokens] = await Promise.all([loadPage('festive'), loadPage('banners'), getConfig(), configTokens()]);
+  const festive = festivePage.content as SiteFestiveEdit;
+  const { banners, words } = bannersPage.content as SiteBannersEdit;
+  const timeZone = config.locale.timezone;
+  const today = localDayOf(now, timeZone);
+  const day = (value: string) => value.slice(0, 10);
+  const startOf = (value: string) => localMidnightUtc(day(value), timeZone);
+  const endOf = (value: string) => localMidnightUtc(addDays(day(value), 1), timeZone);
+
+  const changes: Date[] = [];
+  const watch = (at: Date) => {
+    if (at > now) changes.push(at);
+  };
+
+  const shown = festive.calendar.filter(entry => entry.show);
+  let look: (typeof shown)[number] | null = null;
+  if (festive.on) {
+    if (festive.showNow) {
+      // Its greeting is the one for the coming (or current) dates of that festival, if the calendar has it.
+      const same = shown.filter(entry => entry.festival === festive.showNow);
+      const entry = same.find(e => day(e.to) >= today) ?? same[0] ?? null;
+      look = { festival: festive.showNow, from: today, to: today, greeting: entry?.greeting ?? null, link: entry?.link ?? null, show: true };
+    } else {
+      for (const entry of shown) {
+        watch(startOf(entry.from));
+        watch(endOf(entry.to));
+        if (!look && day(entry.from) <= today && today <= day(entry.to)) look = entry;
+      }
+    }
+  }
+
+  const on = banners.filter(banner => {
+    if (!banner.show) return false;
+    if (banner.from) watch(startOf(banner.from));
+    if (banner.to) watch(endOf(banner.to));
+    if (banner.from && day(banner.from) > today) return false;
+    if (banner.to && day(banner.to) < today) return false;
+    if (banner.festival && banner.festival !== look?.festival) return false;
+    return true;
+  });
+  const firstBar = on.find(banner => banner.placement === 'bar');
+  const firstPopup = on.find(banner => banner.placement === 'popup');
+  const served = on
+    .filter(banner => banner.placement === 'home' || banner === firstBar || banner === firstPopup)
+    .map(banner => {
+      const countdown = banner.countdownTo ? startOf(banner.countdownTo) : null;
+      if (countdown) watch(countdown);
+      return {
+        key: `${banner.id}-${fingerprint(banner)}`,
+        placement: banner.placement,
+        style: banner.style,
+        badge: banner.badge,
+        title: banner.title,
+        text: banner.text,
+        link: banner.link,
+        image: banner.image,
+        icon: banner.icon,
+        countdownTo: countdown && countdown > now ? countdown.toISOString() : null,
+        dismissible: banner.dismissible,
+        homeOnly: banner.homeOnly,
+        delaySeconds: banner.delaySeconds,
+      };
+    });
+
+  const next = changes.length > 0 ? new Date(Math.min(...changes.map(at => at.getTime()))) : null;
+  return fillTokens(
+    siteSeasonalSchema.parse({
+      festive: look
+        ? { festival: look.festival, greeting: look.greeting, link: look.link, strength: festive.strength, where: festive.where }
+        : null,
+      banners: served,
+      words,
+      nextChangeAt: next ? next.toISOString() : null,
+    }),
+    tokens,
+  );
+}
+
+/** How many have asked to hear about the launch. */
+export const waitlistSize = () => SiteWaitlistModel.countDocuments();
+
+async function servedComingSoon(now = new Date()) {
+  const { content } = await loadPage('comingSoon');
+  const edit = content as z.infer<typeof comingSoonEditSchema>;
+  const at = edit.launch.date ? localMidnightUtc(edit.launch.date.slice(0, 10), (await getConfig()).locale.timezone) : null;
+  const waitlist = edit.waitlist;
+  const count = waitlist?.countText ? await waitlistSize() : 0;
+  return comingSoonPageSchema.parse({
+    ...edit,
+    launch: { ...edit.launch, at: at ? at.toISOString() : null, launched: at ? at <= now : false },
+    waitlist: waitlist ? { ...waitlist, count: waitlist.countText && count >= waitlist.countMinimum ? count : null } : null,
+  });
+}
+
 /** The public reads, by what the website asks for. Each answer has its tokens filled. */
 export async function servePage(key: SitePageKey): Promise<unknown> {
   const tokens = await configTokens();
   switch (key) {
+    case 'comingSoon':
+      return fillTokens(await servedComingSoon(), tokens);
+    case 'festive':
+    case 'banners':
+      return serveSeasonal();
     case 'config':
       return fillTokens(await servedConfig(), tokens);
     case 'home':

@@ -1,4 +1,5 @@
 import { DEFAULT_ABOUT } from './about.js';
+import { DEFAULT_COMING_SOON } from './comingSoon.js';
 import { DEFAULT_SITE_CONFIG } from './config.js';
 import { DEFAULT_CONTACT } from './contact.js';
 import { DEFAULT_DELETION } from './deletion.js';
@@ -7,6 +8,7 @@ import { privacyPolicy } from './documents/privacy.js';
 import { rewardsPolicy } from './documents/rewards.js';
 import { termsAndConditions } from './documents/terms.js';
 import { DEFAULT_FAQ_PAGE } from './faq.js';
+import { DEFAULT_BANNERS, DEFAULT_FESTIVE } from './festive.js';
 import { DEFAULT_HOME } from './home.js';
 import { DEFAULT_INVITE } from './invite.js';
 import { DEFAULT_LEGAL_INDEX } from './legal.js';
@@ -29,6 +31,9 @@ export const SITE_PAGE_DEFAULTS = {
   deletion: DEFAULT_DELETION,
   licenses: DEFAULT_LICENSES,
   invite: DEFAULT_INVITE,
+  comingSoon: DEFAULT_COMING_SOON,
+  festive: DEFAULT_FESTIVE,
+  banners: DEFAULT_BANNERS,
 } as const;
 
 /** The policies the site shipped with, by slug. Others are created on the panel. */

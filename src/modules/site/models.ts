@@ -100,3 +100,24 @@ const siteEnquirySchema = new Schema(
 siteEnquirySchema.index({ status: 1, createdAt: -1 });
 siteEnquirySchema.index({ email: 1, createdAt: -1 });
 export const SiteEnquiryModel = model('SiteEnquiry', siteEnquirySchema);
+
+/**
+ * Somebody who asked, on the website, to hear the day the app is out. One
+ * row per address (asking twice changes nothing but the phone they named);
+ * `userId` is filled when the address is already a member's. Read on the
+ * panel's Waitlist page and downloaded from there for the launch email.
+ */
+const siteWaitlistSchema = new Schema(
+  {
+    _id: { type: String, required: true },
+    email: { type: String, required: true },
+    name: { type: String, default: null },
+    platform: { type: String, enum: ['android', 'ios', null], default: null },
+    page: { type: String, default: null },
+    userId: { type: String, default: null },
+  },
+  { timestamps: true, collection: 'site_waitlist', versionKey: false },
+);
+siteWaitlistSchema.index({ email: 1 }, { unique: true });
+siteWaitlistSchema.index({ createdAt: -1 });
+export const SiteWaitlistModel = model('SiteWaitlist', siteWaitlistSchema);

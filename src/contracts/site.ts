@@ -63,10 +63,25 @@ export const siteToneSchema = z
 
 export const siteLinkSchema = z.object({ label: z.string().min(1), href });
 
+/** A picture's web address, from the Images page or anywhere public. */
+const imageUrl = z.url().meta({ widget: 'image' });
+
 const seoSchema = z
   .object({
-    title: z.string().min(1).meta({ description: 'The browser tab and the search result headline.' }),
-    description: z.string().min(1).meta({ multiline: true }).meta({ description: 'The line under the headline in search results and link previews.' }),
+    title: z.string().min(1).meta({ description: 'The browser tab and the search result headline. Best under 60 characters.' }),
+    description: z
+      .string()
+      .min(1)
+      .meta({ multiline: true })
+      .meta({ description: 'The line under the headline in search results and link previews. Best between 70 and 160 characters.' }),
+    image: imageUrl
+      .nullable()
+      .default(null)
+      .meta({ title: 'Share picture', description: 'Shown when this page is shared on WhatsApp, Facebook or X — 1200 × 630 works best. Empty uses the site’s own.' }),
+    noindex: z
+      .boolean()
+      .default(false)
+      .meta({ title: 'Keep out of search results', description: 'On: Google and Bing are asked not to list this page, and it leaves the sitemap.' }),
   })
   .meta({ title: 'Search & sharing' });
 
@@ -125,13 +140,47 @@ const siteFrame = z.object({
     tagline: z.string().min(1),
     description: z.string().min(1).meta({ multiline: true }),
   }),
-  seo: z.object({
-    siteUrl: z.url(),
-    titleTemplate: z.string().includes('%s').meta({ description: '%s is replaced by each page’s own title.' }),
-    defaultTitle: z.string().min(1),
-    description: z.string().min(1).meta({ multiline: true }),
-    keywords: z.array(z.string()),
-  }),
+  seo: z
+    .object({
+      siteUrl: z.url(),
+      titleTemplate: z.string().includes('%s').meta({ description: '%s is replaced by each page’s own title.' }),
+      defaultTitle: z.string().min(1),
+      description: z.string().min(1).meta({ multiline: true }),
+      keywords: z.array(z.string()),
+      shareImage: imageUrl
+        .nullable()
+        .default(null)
+        .meta({ title: 'Share picture', description: 'The picture a shared link shows when its page has none of its own — 1200 × 630. Empty draws one from the name and tagline.' }),
+      twitterHandle: z
+        .string()
+        .trim()
+        .regex(/^@?[A-Za-z0-9_]{1,15}$/, 'An X handle, like @vokve')
+        .nullable()
+        .default(null)
+        .meta({ title: 'X (Twitter) handle', description: 'Credited on link previews in X, like @vokve. Empty for none.' }),
+      indexing: z
+        .boolean()
+        .default(true)
+        .meta({ title: 'Let search engines list the site', description: 'Off: every page asks Google and Bing not to list it and robots.txt turns them away — for a site not ready to be found.' }),
+      verification: z
+        .object({
+          google: z.string().trim().max(120).nullable().default(null).meta({ title: 'Google Search Console code', description: 'The content="…" part of the meta tag Search Console gives you. Empty for none.' }),
+          bing: z.string().trim().max(120).nullable().default(null).meta({ title: 'Bing Webmaster code', description: 'The content="…" part of Bing’s msvalidate.01 tag. Empty for none.' }),
+        })
+        .default({ google: null, bing: null })
+        .meta({ title: 'Prove the site is ours', description: 'So Search Console and Bing Webmaster Tools can show how the site does in search.' }),
+      structuredData: z
+        .object({
+          show: z.boolean().default(true).meta({ title: 'Describe us to search engines', description: 'Tells Google, in its own format, who we are, that VOKVE is a free app, and the FAQ’s questions — what can earn the richer search results.' }),
+          appCategory: z
+            .enum(['HealthApplication', 'SportsApplication', 'LifestyleApplication'])
+            .default('HealthApplication')
+            .meta({ title: 'App category' }),
+        })
+        .default({ show: true, appCategory: 'HealthApplication' })
+        .meta({ title: 'Structured data' }),
+    })
+    .meta({ title: 'Search engines (SEO)' }),
   announcement: z
     .object({ badge: z.string().nullable(), text: z.string().min(1), link: siteLinkSchema.nullable() })
     .nullable()
@@ -300,12 +349,13 @@ const downloadSchema = z
  * The home page's sections below the hero, in the order they are drawn.
  * The panel can hide one and move them about; the hero always comes first.
  */
-export const HOME_SECTION_IDS = ['stats', 'howItWorks', 'features', 'challenges', 'fairPlay', 'privacy', 'faq', 'download'] as const;
+export const HOME_SECTION_IDS = ['stats', 'comingSoon', 'howItWorks', 'features', 'challenges', 'fairPlay', 'privacy', 'faq', 'download'] as const;
 export type HomeSectionId = (typeof HOME_SECTION_IDS)[number];
 
 /** The `#anchor` each one has on the page — what the menu and footer link to. */
 export const HOME_SECTION_ANCHORS: Record<HomeSectionId, string | null> = {
   stats: null,
+  comingSoon: 'coming-soon',
   howItWorks: 'how-it-works',
   features: 'features',
   challenges: 'challenges',
@@ -314,6 +364,43 @@ export const HOME_SECTION_ANCHORS: Record<HomeSectionId, string | null> = {
   faq: 'faq',
   download: 'download',
 };
+
+/**
+ * A layout brought up to this build's sections: a section added since it
+ * was saved goes in where it ships (after the one it follows), switched on.
+ * Without it, every layout saved before a new section existed would fail
+ * "each section exactly once" — the home page would fall back to its
+ * shipped copy, and a panel tab opened before the deploy could not save.
+ *
+ * Reading a saved copy (`keepFaults` off) also drops names this build does
+ * not know and repeats, so a section retired later cannot break the page;
+ * a save keeps them, so the shape can refuse them by name.
+ */
+export function normaliseHomeLayout(value: unknown, { keepFaults = false } = {}): unknown {
+  if (!Array.isArray(value)) return value;
+  const known = new Set<string>(HOME_SECTION_IDS);
+  const seen = new Set<string>();
+  const list: unknown[] = [];
+  for (const entry of value) {
+    const id = entry && typeof entry === 'object' ? (entry as { id?: unknown }).id : undefined;
+    const fits = typeof id === 'string' && known.has(id) && !seen.has(id);
+    if (typeof id === 'string') seen.add(id);
+    if (fits || keepFaults) list.push(entry);
+  }
+  const idAt = (index: number) => {
+    const entry = list[index];
+    return entry && typeof entry === 'object' ? (entry as { id?: unknown }).id : undefined;
+  };
+  HOME_SECTION_IDS.forEach((id, index) => {
+    if (seen.has(id)) return;
+    const before = HOME_SECTION_IDS.slice(0, index).reverse().find(other => seen.has(other));
+    let at = 0;
+    if (before) for (let i = 0; i < list.length; i++) if (idAt(i) === before) at = i + 1;
+    list.splice(at, 0, { id, show: true });
+    seen.add(id);
+  });
+  return list;
+}
 
 /** `/#features` or `#features` → `features`; anything else → null. */
 export function homeAnchorOf(link: string): string | null {
@@ -653,6 +740,299 @@ export const invitePageSchema = z.object({
     .meta({ description: 'The shape an invite code must have — the server’s own alphabet and length.' }),
 });
 export const inviteEditSchema = invitePageSchema;
+
+// ─── Festive looks, banners and the launch (GET /site/seasonal) ────────────
+
+/**
+ * The festive looks the website can draw (`vokve-frontend/src/components/festive`):
+ * a garland under the header and pieces floating over the page, in the
+ * festival's colours. Adding one is a drawing on the site and a name here.
+ */
+export const SITE_FESTIVALS = ['newyear', 'republic', 'holi', 'eid', 'independence', 'diwali', 'christmas', 'celebration'] as const;
+export type SiteFestival = (typeof SITE_FESTIVALS)[number];
+
+const festivalSchema = z.enum(SITE_FESTIVALS).meta({
+  title: 'Festival',
+  description:
+    'newyear: confetti and gold stars · republic and independence: the tricolour and kites · holi: colour powder · eid: crescent, stars and lanterns · diwali: marigolds, diyas and sparks · christmas: lights and snow · celebration: confetti in our colours, for a launch or a birthday.',
+});
+
+/** An object with a `from` and a `to` day, the second not before the first. */
+const dayRange = <T extends z.ZodRawShape>(shape: T) =>
+  z.object(shape).refine(
+    (value: unknown) => {
+      const { from, to } = value as { from?: string | null; to?: string | null };
+      return !from || !to || to.slice(0, 10) >= from.slice(0, 10);
+    },
+    { message: 'The last day cannot come before the first', path: ['to'] },
+  );
+
+export const siteFestiveEditSchema = z.object({
+  on: z
+    .boolean()
+    .default(true)
+    .meta({ title: 'Festive looks on', description: 'Off: the site keeps its everyday look whatever the calendar says.' }),
+  showNow: festivalSchema
+    .nullable()
+    .default(null)
+    .meta({
+      title: 'Show a look right now',
+      description: 'Puts this look on the site for everyone straight away, whatever the dates below — to try one out, or for a day not on the calendar. Empty follows the calendar.',
+    }),
+  strength: z
+    .enum(['gentle', 'lively'])
+    .default('gentle')
+    .meta({ title: 'How much', description: 'gentle: a few pieces drifting by. lively: a fuller sky, best for the big day itself.' }),
+  where: z
+    .enum(['everywhere', 'home'])
+    .default('everywhere')
+    .meta({ title: 'Where the pieces float', description: 'The garland under the header is on every page either way.' }),
+  calendar: z
+    .array(
+      dayRange({
+        festival: festivalSchema,
+        from: isoDate.meta({ title: 'First day', description: 'From midnight, India time.' }),
+        to: isoDate.meta({ title: 'Last day', description: 'Until the end of this day, India time.' }),
+        greeting: z
+          .string()
+          .trim()
+          .max(120)
+          .nullable()
+          .default(null)
+          .meta({ title: 'Greeting', description: 'One line above the home page’s headline while it is on — “Happy Holi! Walk in colour today.” Empty for none.' }),
+        link: siteLinkSchema.nullable().default(null).meta({ title: 'Greeting link', description: 'Where the greeting leads. Empty for no link.' }),
+        show: z.boolean().default(true).meta({ title: 'On' }),
+      }),
+    )
+    .max(60)
+    .meta({
+      title: 'Calendar',
+      description: 'Each festival and the days it shows, India time. When two overlap, the one higher in the list wins. Lunar dates (Holi, Eid, Diwali) move every year — check them.',
+    }),
+});
+export type SiteFestiveEdit = z.infer<typeof siteFestiveEditSchema>;
+
+export const SITE_BANNER_PLACEMENTS = ['bar', 'home', 'popup'] as const;
+
+const bannerIdSchema = z
+  .string()
+  .trim()
+  .regex(/^[a-z0-9][a-z0-9-]{1,39}$/, 'A short name: lowercase letters, numbers and hyphens, like diwali-sale')
+  .meta({ title: 'Name', description: 'Only for us. A visitor who closes a banner does not see it again until its words change.' });
+
+export const siteBannerEditSchema = dayRange({
+  id: bannerIdSchema,
+  show: z.boolean().default(true).meta({ title: 'On' }),
+  placement: z.enum(SITE_BANNER_PLACEMENTS).meta({
+    title: 'Where',
+    description: 'bar: a strip above the header, on every page (the first one on wins). home: a card under the home page’s headline. popup: a small card in the corner a few seconds after a page opens (the first one on wins).',
+  }),
+  style: z
+    .enum(['brand', 'dark', 'soft', 'festive'])
+    .default('brand')
+    .meta({ title: 'Colours', description: 'brand: our red. dark: near-black. soft: the paper colour with a hairline. festive: the colours of the festival on now (our red when none is).' }),
+  badge: z.string().trim().max(24).nullable().default(null).meta({ description: 'A short tag before the title — “New”, “Diwali offer”. Empty for none.' }),
+  title: z.string().trim().min(1).max(120),
+  text: text.nullable().default(null).meta({ description: 'A line or two under the title (home and popup; the bar shows only the title).' }),
+  link: siteLinkSchema.nullable().default(null).meta({ title: 'Button', description: 'Where it leads. Empty for no button.' }),
+  image: imageUrl.nullable().default(null).meta({ title: 'Picture', description: 'Home and popup only. Empty for none.' }),
+  icon: iconName.nullable().default(null).meta({ description: 'A small line icon beside the title, when there is no picture. Empty for none.' }),
+  countdownTo: isoDate
+    .nullable()
+    .default(null)
+    .meta({ title: 'Count down to', description: 'Shows days, hours, minutes and seconds until midnight (India time) at the start of this day. Empty for no countdown; once it passes the countdown goes away.' }),
+  from: isoDate.nullable().default(null).meta({ title: 'First day', description: 'Empty: from now.' }),
+  to: isoDate.nullable().default(null).meta({ title: 'Last day', description: 'Empty: until it is switched off.' }),
+  festival: festivalSchema
+    .nullable()
+    .default(null)
+    .meta({ title: 'Only during', description: 'Shown only while this festival’s look is on. Empty: whatever the look.' }),
+  dismissible: z.boolean().default(true).meta({ title: 'Can be closed', description: 'Shows a × — closed, it stays closed in that browser until its words change.' }),
+  homeOnly: z.boolean().default(false).meta({ title: 'Home page only', description: 'For a popup: only on the home page.' }),
+  delaySeconds: z.number().int().min(0).max(60).default(4).meta({ title: 'Popup delay (seconds)', description: 'How long after the page opens a popup appears.' }),
+});
+
+export const siteBannersEditSchema = z.object({
+  banners: z
+    .array(siteBannerEditSchema)
+    .max(30)
+    .superRefine((list, context) => {
+      const seen = new Set<string>();
+      list.forEach((banner, index) => {
+        if (seen.has(banner.id)) context.addIssue({ code: 'custom', path: [index, 'id'], message: 'Another banner already has this name' });
+        seen.add(banner.id);
+      });
+    })
+    .meta({ title: 'Banners', description: 'Switch one on, give it dates if it should start or stop by itself, and save.' }),
+  words: z
+    .object({
+      days: z.string().min(1),
+      hours: z.string().min(1),
+      minutes: z.string().min(1),
+      seconds: z.string().min(1),
+      close: z.string().min(1),
+    })
+    .default({ days: 'days', hours: 'hrs', minutes: 'min', seconds: 'sec', close: 'Close' })
+    .meta({ title: 'Small words', description: 'The countdown’s units and the close button’s name for screen readers.' }),
+});
+export type SiteBannersEdit = z.infer<typeof siteBannersEditSchema>;
+
+const servedBannerSchema = z.object({
+  /** The name plus a fingerprint of the words: a closed banner reappears when they change. */
+  key: z.string().min(1),
+  placement: z.enum(SITE_BANNER_PLACEMENTS),
+  style: z.enum(['brand', 'dark', 'soft', 'festive']),
+  badge: z.string().nullable(),
+  title: z.string().min(1),
+  text: z.string().nullable(),
+  link: siteLinkSchema.nullable(),
+  image: z.url().nullable(),
+  icon: z.string().nullable(),
+  /** The instant counted down to; null for none or once it has passed. */
+  countdownTo: z.iso.datetime({ offset: true }).nullable(),
+  dismissible: z.boolean(),
+  homeOnly: z.boolean(),
+  delaySeconds: z.number().int().min(0),
+});
+
+export const siteSeasonalSchema = z.object({
+  festive: z
+    .object({
+      festival: z.enum(SITE_FESTIVALS),
+      greeting: z.string().nullable(),
+      link: siteLinkSchema.nullable(),
+      strength: z.enum(['gentle', 'lively']),
+      where: z.enum(['everywhere', 'home']),
+    })
+    .nullable(),
+  banners: z.array(servedBannerSchema),
+  words: siteBannersEditSchema.shape.words.unwrap(),
+  /** When what is served here next changes by itself (a festival or a banner starting or ending); null for never. */
+  nextChangeAt: z.iso.datetime({ offset: true }).nullable(),
+});
+
+// ─── /site/pages/coming-soon — the app's launch and what is on the way ────
+
+export const SITE_FEATURE_STATUSES = ['planned', 'building', 'testing', 'ready'] as const;
+
+const waitlistCopyObject = z
+  .object({
+    title: z.string().min(1),
+    subtitle: text.nullable(),
+    emailLabel: z.string().min(1),
+    emailPlaceholder: z.string().nullable(),
+    nameLabel: z.string().nullable().meta({ description: 'Empty leaves the name box out.' }),
+    platformLabel: z.string().nullable().meta({ description: 'The “Which phone?” question. Empty leaves it out.' }),
+    androidLabel: z.string().min(1),
+    iosLabel: z.string().min(1),
+    submitLabel: z.string().min(1),
+    sendingLabel: z.string().min(1),
+    successTitle: z.string().min(1),
+    successBody: text,
+    errorBody: text,
+    rateLimitedBody: text,
+    consent: text.nullable().meta({ description: 'The small print under the button; [links](/privacy) allowed.' }),
+    countText: z
+      .string()
+      .includes('{count}')
+      .nullable()
+      .meta({ title: 'How many are waiting', description: '{count} is replaced by the number on the list — “{count} people are already waiting”. Empty never shows it.' }),
+    countMinimum: z
+      .number()
+      .int()
+      .min(0)
+      .default(50)
+      .meta({ title: 'Show the number from', description: 'Below this many, the line is left out — a small number does not persuade anybody.' }),
+  });
+
+const waitlistCopySchema = waitlistCopyObject
+  .nullable()
+  .meta({ title: 'Waitlist form', description: 'People leave their email to hear the day the app is out; they land on Website › Waitlist. Empty hides the form.' });
+
+const comingSoonBase = z.object({
+  seo: seoSchema,
+  hero: z.object({
+    eyebrow: z.string().nullable(),
+    title: z.string().min(1),
+    highlight: z.string().nullable().meta({ description: 'A part of the title to set in red. Empty for none.' }),
+    subtitle: text,
+  }),
+  launch: z
+    .object({
+      date: isoDate.nullable().meta({ title: 'Launch day', description: 'The countdown runs to midnight, India time, at its start. Empty: no countdown.' }),
+      note: z.string().nullable().meta({ description: 'A line under the countdown — “Android first, iPhone soon after”. Empty for none.' }),
+      launchedText: z.string().min(1).meta({ title: 'Once the day comes', description: 'Shown instead of the countdown from the launch day on.' }),
+      words: z.object({ days: z.string(), hours: z.string(), minutes: z.string(), seconds: z.string() }).meta({ title: 'Countdown words' }),
+    })
+    .meta({ title: 'Launch' }),
+  waitlist: waitlistCopySchema,
+  features: sectionHead
+    .extend({
+      items: z
+        .array(
+          z.object({
+            icon: iconName,
+            title: z.string().min(1),
+            body: text,
+            status: z.enum(SITE_FEATURE_STATUSES).default('planned').meta({ description: 'planned · building · testing · ready (at launch).' }),
+            eta: z.string().nullable().default(null).meta({ title: 'When', description: '“Early 2027”, “At launch”. Empty for none.' }),
+          }),
+        )
+        .max(24),
+    })
+    .meta({ title: 'Coming features' }),
+  statusWords: z
+    .object({ planned: z.string().min(1), building: z.string().min(1), testing: z.string().min(1), ready: z.string().min(1) })
+    .meta({ title: 'Status words' }),
+  share: z
+    .object({
+      title: z.string().min(1),
+      body: text.nullable(),
+      message: z.string().min(1).meta({ description: 'What is sent with the link when someone shares it.' }),
+      buttonLabel: z.string().min(1),
+      copiedLabel: z.string().min(1),
+    })
+    .nullable()
+    .meta({ title: 'Tell a friend', description: 'A share button after the form (WhatsApp and the phone’s own share sheet). Empty hides it.' }),
+  home: z
+    .object({
+      eyebrow: z.string().nullable(),
+      title: z.string().min(1),
+      subtitle: text.nullable(),
+      items: z.number().int().min(0).max(6).default(3).meta({ title: 'Features shown', description: 'How many of the coming features the home page lists, from the top.' }),
+      cta: siteLinkSchema.meta({ title: 'Button' }),
+    })
+    .meta({ title: 'On the home page', description: 'The short version under the home page’s headline. Switch it off or move it in Home › Sections.' }),
+});
+
+export const comingSoonEditSchema = comingSoonBase;
+
+export const comingSoonPageSchema = comingSoonBase.extend({
+  launch: comingSoonBase.shape.launch.extend({
+    /** The instant counted down to; null without a date. */
+    at: z.iso.datetime({ offset: true }).nullable(),
+    launched: z.boolean(),
+  }),
+  waitlist: waitlistCopyObject
+    .extend({
+      /** How many are on the list; null below the minimum or with no line to put it in. */
+      count: z.number().int().nonnegative().nullable(),
+    })
+    .nullable(),
+});
+
+/** `POST /site/waitlist` — what the website's waitlist form sends. */
+export const siteWaitlistBodySchema = z
+  .object({
+    email: z.email('That email address does not look right').trim().max(160),
+    name: z.string().trim().max(80).nullable().optional(),
+    platform: z.enum(['android', 'ios']).nullable().optional(),
+    page: z.string().trim().max(200).nullable().optional(),
+    /** A box people cannot see: anything in it is a bot. */
+    website: z.string().max(500).optional(),
+  })
+  .strict();
+export type SiteWaitlistBody = z.infer<typeof siteWaitlistBodySchema>;
 
 // ─── The contact form ───────────────────────────────────────────────────────
 

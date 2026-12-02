@@ -37,6 +37,8 @@ describe('the website’s content (RULES P22)', () => {
       '/site/pages/contact',
       '/site/pages/licenses',
       '/site/pages/invite',
+      '/site/pages/coming-soon',
+      '/site/seasonal',
       '/site/faqs',
       '/site/legal',
       '/site/account-deletion',
@@ -184,7 +186,7 @@ describe('editing a page on the panel (RULES P22)', () => {
     expect((await admin('get', '/admin/site/pages/nothing')).status).toBe(404);
 
     const overview = (await admin('get', '/admin/site')).body;
-    expect(overview.pages).toHaveLength(9);
+    expect(overview.pages).toHaveLength(12);
     expect(overview.documents).toHaveLength(5);
     expect(overview).toMatchObject({ siteUrl: 'https://vokve.com', refresh: 'off', enquiries: { new: 0, open: 0, total: 0 } });
   });
@@ -297,7 +299,7 @@ describe('the home page’s sections, and the Help centre’s website switch (RU
 
   it('serves the sections in the panel’s order, without the hidden ones or any link to them', async () => {
     const before = (await get('/site/pages/home')).body;
-    expect(before.sections).toEqual(['stats', 'howItWorks', 'features', 'challenges', 'fairPlay', 'privacy', 'faq', 'download']);
+    expect(before.sections).toEqual(['stats', 'comingSoon', 'howItWorks', 'features', 'challenges', 'fairPlay', 'privacy', 'faq', 'download']);
 
     env.SITE_REVALIDATE_URL = 'https://vokve.test/api/revalidate';
     env.SITE_REVALIDATE_SECRET = 'site-secret-site-secret';
@@ -317,7 +319,8 @@ describe('the home page’s sections, and the Help centre’s website switch (RU
     expect(JSON.parse(String(fetchSpy.mock.calls[0]![1]!.body)).tags).toEqual(['site:home', 'site:config']);
 
     const home = (await get('/site/pages/home')).body;
-    expect(home.sections).toEqual(['stats', 'faq', 'challenges', 'privacy', 'download']);
+    // A layout from before "Coming soon" existed gets it after the section it follows.
+    expect(home.sections).toEqual(['stats', 'comingSoon', 'faq', 'challenges', 'privacy', 'download']);
     // "See how it works" pointed at a hidden section, so the hero drops it.
     expect(home.hero.secondaryCta).toBeNull();
     expect(home).not.toHaveProperty('layout');

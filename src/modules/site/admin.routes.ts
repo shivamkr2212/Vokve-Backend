@@ -34,6 +34,7 @@ import {
   replyToEnquiry,
   updateEnquiry,
 } from './enquiries.service.js';
+import { listWaitlist, removeFromWaitlist, waitlistQuery } from './waitlist.service.js';
 
 /** The panel's Website section (RULES P22): pages, documents, history, and the contact form's inbox. */
 export const adminSiteRouter = guardedRouter();
@@ -124,4 +125,14 @@ adminSiteRouter.post('/admin/site/enquiries/:enquiryId/replies', validate('body'
 
 adminSiteRouter.delete('/admin/site/enquiries/:enquiryId', async (req, res) => {
   res.json(await deleteEnquiry(req.ctx.adminActor!, String(req.params.enquiryId)));
+});
+
+// ─── Waitlist ──────────────────────────────────────────────────────────────
+
+adminSiteRouter.get('/admin/site/waitlist', validate('query', waitlistQuery), async (req, res) => {
+  res.json(await listWaitlist(req.query as unknown as z.infer<typeof waitlistQuery>));
+});
+
+adminSiteRouter.delete('/admin/site/waitlist/:entryId', async (req, res) => {
+  res.json(await removeFromWaitlist(req.ctx.adminActor!, String(req.params.entryId)));
 });

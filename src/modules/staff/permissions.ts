@@ -129,9 +129,9 @@ export const PERMISSION_GROUPS = [
       { key: 'website.view', label: 'read the website’s pages and documents' },
       { key: 'website.edit', label: 'edit, restore or publish website pages and documents' },
       { key: 'website.delete', label: 'delete a website document' },
-      { key: 'enquiries.view', label: 'read messages from the website’s contact form' },
+      { key: 'enquiries.view', label: 'read messages from the website’s contact form, and its launch waitlist' },
       { key: 'enquiries.reply', label: 'answer a website message or change its status' },
-      { key: 'enquiries.delete', label: 'delete a website message' },
+      { key: 'enquiries.delete', label: 'delete a website message, or take somebody off the waitlist' },
     ],
   },
   {
@@ -516,6 +516,8 @@ export const ROUTE_PERMISSIONS: Record<string, RouteRule> = {
   'PUT /admin/site/enquiries/:enquiryId': 'enquiries.reply',
   'POST /admin/site/enquiries/:enquiryId/replies': 'enquiries.reply',
   'DELETE /admin/site/enquiries/:enquiryId': 'enquiries.delete',
+  'GET /admin/site/waitlist': 'enquiries.view',
+  'DELETE /admin/site/waitlist/:entryId': 'enquiries.delete',
 
   // ─── System ──────────────────────────────────────────────────────────────
   'GET /admin/config': 'config.view',

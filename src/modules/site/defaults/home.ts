@@ -19,6 +19,7 @@ export const DEFAULT_HOME: z.input<typeof homeEditSchema> = {
   },
   layout: [
     { id: 'stats', show: true },
+    { id: 'comingSoon', show: true },
     { id: 'howItWorks', show: true },
     { id: 'features', show: true },
     { id: 'challenges', show: true },
