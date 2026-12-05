@@ -1,3 +1,5 @@
+import { STARTER_TREE } from '../modules/commerce/starterTree.js';
+
 /**
  * Catalogue fixtures, copied from the client's `seedData.workoutTemplates` so
  * a fresh database renders the same Workouts screen the mock did. Exercises
@@ -66,29 +68,70 @@ const listed = (daysAgo: number) => new Date(Date.now() - daysAgo * 86_400_000);
  * somebody renamed — these are the shop's own four — but it never touches
  * a shelf that was added after it.
  */
+/**
+ * The top of the tree (D-127): who it is for, or the sport. The four shelves
+ * the shop opened with hang under Sports; Men, Women and Kids hold shelves
+ * of the standard tree (`STARTER_TREE`) that the seeded items are *also*
+ * listed on — the same tee on Sports › Sportswear, Men › Clothing and
+ * Women › Clothing, one row and one stock count.
+ */
+export const SHOP_DEPARTMENTS = STARTER_TREE.map((department, index) => ({
+  _id: department.slug,
+  name: department.name,
+  description: department.description,
+  icon: department.icon,
+  sort: index + 1,
+  active: true,
+}));
+
+/** A shelf of the standard tree, as the seed writes it under its department. */
+function starterShelf(slug: string, sort: number) {
+  for (const department of STARTER_TREE) {
+    const shelf = department.shelves.find(entry => entry.slug === slug);
+    if (shelf) {
+      return {
+        _id: shelf.slug,
+        name: shelf.name,
+        description: '',
+        icon: shelf.icon,
+        sort,
+        department: department.slug,
+        subcategories: shelf.subcategories,
+      };
+    }
+  }
+  throw new Error(`No ${slug} in the standard tree`);
+}
+
+/** How many of `SHOP_CATEGORIES` are the four the shop opened with; the rest come from the standard tree. */
+export const LEGACY_SHELVES = 4;
+
 export const SHOP_CATEGORIES = [
   {
     _id: 'clothing',
-    name: 'Clothes',
+    name: 'Sportswear',
     description: 'What you train in.',
     icon: 'shirt',
     sort: 1,
+    department: 'sports',
     subcategories: ['T-shirts', 'Tops', 'Hoodies', 'Bottoms', 'Headwear', 'Socks'],
   },
   {
     _id: 'gym',
-    name: 'Gym',
+    name: 'Gym & Fitness',
     description: 'What you train with.',
     icon: 'dumbbell',
     sort: 2,
+    department: 'sports',
     subcategories: ['Mats', 'Weights', 'Bands', 'Cardio', 'Support', 'Recovery'],
   },
   {
     _id: 'sports',
-    name: 'Sports',
+    name: 'Sports Gear',
     description: 'What you play with.',
     icon: 'trophy',
     sort: 3,
+    department: 'sports',
     subcategories: ['Running', 'Cricket', 'Football', 'Badminton', 'Tennis', 'Swimming'],
   },
   {
@@ -97,9 +140,44 @@ export const SHOP_CATEGORIES = [
     description: 'The small things that go with any of them.',
     icon: 'watch',
     sort: 4,
+    department: 'sports',
     subcategories: ['Bottles', 'Bags', 'Towels', 'Wearables'],
   },
-] as const;
+  starterShelf('men-clothing', 5),
+  starterShelf('men-accessories', 6),
+  starterShelf('women-clothing', 7),
+  starterShelf('women-accessories', 8),
+  starterShelf('kids-sports', 9),
+];
+
+/** Where each seeded item is also listed (D-127), by the item's slug. */
+const ALSO_IN: Record<string, { category: string; subcategory: string }[]> = {
+  tee: [{ category: 'men-clothing', subcategory: 'T-shirts' }, { category: 'women-clothing', subcategory: 'T-shirts & Tops' }],
+  'tank-top': [{ category: 'men-clothing', subcategory: 'T-shirts' }],
+  hoodie: [{ category: 'men-clothing', subcategory: 'Hoodies & Jackets' }, { category: 'women-clothing', subcategory: 'Hoodies & Jackets' }],
+  shorts: [{ category: 'men-clothing', subcategory: 'Shorts & Joggers' }, { category: 'women-clothing', subcategory: 'Shorts & Joggers' }],
+  joggers: [{ category: 'men-clothing', subcategory: 'Track Pants' }, { category: 'women-clothing', subcategory: 'Track Pants' }],
+  'sports-bra': [{ category: 'women-clothing', subcategory: 'Sports Bras' }],
+  cap: [{ category: 'men-clothing', subcategory: 'Caps' }, { category: 'women-clothing', subcategory: 'Caps' }],
+  socks: [{ category: 'men-clothing', subcategory: 'Socks' }, { category: 'women-clothing', subcategory: 'Socks' }],
+  'gym-gloves': [{ category: 'men-accessories', subcategory: 'Gloves' }, { category: 'women-accessories', subcategory: 'Gloves' }],
+  'steel-bottle': [{ category: 'men-accessories', subcategory: 'Bottles' }, { category: 'women-accessories', subcategory: 'Bottles' }],
+  shaker: [{ category: 'men-accessories', subcategory: 'Bottles' }, { category: 'women-accessories', subcategory: 'Bottles' }],
+  'gym-bag': [{ category: 'men-accessories', subcategory: 'Bags' }, { category: 'women-accessories', subcategory: 'Bags' }],
+  sweatbands: [
+    { category: 'men-accessories', subcategory: 'Headbands & Wristbands' },
+    { category: 'women-accessories', subcategory: 'Headbands & Wristbands' },
+  ],
+  football: [{ category: 'kids-sports', subcategory: 'Balls' }],
+  'badminton-set': [{ category: 'kids-sports', subcategory: 'Rackets' }],
+  'tennis-balls': [{ category: 'kids-sports', subcategory: 'Balls' }],
+  'swim-goggles': [{ category: 'kids-sports', subcategory: 'Swimming' }],
+};
+
+/** The other places a seeded item is listed; empty for one listed only on its own shelf. */
+export function seededAlsoIn(id: string): { category: string; subcategory: string }[] {
+  return ALSO_IN[id] ?? [];
+}
 
 export const SHOP_ITEMS = [
   // ── Clothing ─────────────────────────────────────────────────────────────

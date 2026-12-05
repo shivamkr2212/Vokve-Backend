@@ -337,6 +337,20 @@ aboutRouter.get('/media/avatars/:id', async (req, res) => {
   res.type(media.contentType).send(media.data);
 });
 
+/**
+ * A photo with a product review (D-130), served like an avatar: no session,
+ * an unguessable id, cached for good. Only the reviews say which photos are
+ * published; the address of a waiting one is known to its writer alone.
+ */
+aboutRouter.get('/media/reviews/:id', async (req, res) => {
+  const media = await getMedia(String(req.params.id), 'review');
+  if (!media) throw Errors.notFound('That image');
+  res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Content-Disposition', 'inline');
+  res.type(media.contentType).send(media.data);
+});
+
 aboutRouter.get('/app/about', async (req, res) => {
   res.json(await getAbout({ platform: req.ctx.platform, appVersion: req.ctx.appVersion, build: req.ctx.build }));
 });

@@ -3,11 +3,13 @@ import { getConfig } from '../../config/remote.js';
 import { ApiError, Errors } from '../../lib/errors.js';
 import { itemModeInForce, moneyPaymentsAccepted, shopModeInForce } from '../../lib/payments.js';
 import { shopBadgeSchema } from '../../contracts/index.js';
-import { CartModel, OrderModel, ReviewModel, ShopInventoryModel, ShopItemModel, WishlistModel } from '../commerce/models.js';
+import { CartModel, OrderModel, ReviewModel, ShopBannerModel, ShopInventoryModel, ShopItemModel, ShopItemViewModel, ShopQuestionModel, WishlistModel } from '../commerce/models.js';
 import { mediaByName, nameKeyOf } from './media.service.js';
+import { MediaModel } from '../account/models.js';
 import { UserModel } from '../identity/models.js';
 import { AuditLogModel } from '../platform/models.js';
-import { assertShelf } from './categories.service.js';
+import { assertShelf, checkPlacements, placementBody, placementFromPath } from './categories.service.js';
+import { departmentOfShelf, listedOn } from '../commerce/shelves.js';
 
 /**
  * The shelf itself (RULES R1, R11).
@@ -63,6 +65,12 @@ export const itemBody = z
     category: z.string().trim().min(1).max(40),
     subcategory: z.string().trim().max(60).nullable().optional(),
     /**
+     * The other places it is listed (D-127) — a men's running tee filed on
+     * Men › Clothing and also found under Sports › Running. Replaces the
+     * whole list when sent; each shelf and name is checked like the main one.
+     */
+    alsoIn: z.array(placementBody).max(10).optional(),
+    /**
      * How this item may be bought: coins only, money only, or both at the
      * shop's shares. Null follows ⚙ `commerce.paymentMode`.
      */
@@ -80,6 +88,31 @@ export const itemBody = z
     highlights: z.array(facet).max(12).optional(),
     features: z.array(feature).max(12).optional(),
     specs: z.array(facet).max(20).optional(),
+    /**
+     * The promises around it (D-130): extra days before it ships, its own
+     * seller, its own return days (null = the shop's ⚙ `commerce.returnWindowDays`,
+     * 0 = no return), its warranty, and the maker's facts for "All details".
+     */
+    handlingDays: z.number().int().min(0).max(60).optional(),
+    sellerName: z.string().trim().max(80).nullable().optional(),
+    returnDays: z.number().int().min(0).max(365).nullable().optional(),
+    warranty: z
+      .object({ summary: z.string().trim().min(1).max(80), details: z.string().trim().max(1000).nullable().optional() })
+      .strict()
+      .nullable()
+      .optional(),
+    manufacturerInfo: z
+      .object({
+        manufacturer: z.string().trim().max(300).nullable().optional(),
+        packer: z.string().trim().max(300).nullable().optional(),
+        importer: z.string().trim().max(300).nullable().optional(),
+        countryOfOrigin: z.string().trim().max(60).nullable().optional(),
+        genericName: z.string().trim().max(80).nullable().optional(),
+        netQuantity: z.string().trim().max(60).nullable().optional(),
+      })
+      .strict()
+      .nullable()
+      .optional(),
     sort: z.number().int().min(-10_000).max(10_000).optional(),
     active: z.boolean().optional(),
     /** Written straight to `shop_inventory`, since nobody lists a thing they have none of. */
@@ -112,6 +145,17 @@ export const itemImportRow = itemBody
   .extend({
     id: z.string().trim().regex(/^[a-z0-9][a-z0-9-]{1,48}$/, 'A slug looks like travel-bottle').optional(),
     line: z.number().int().min(1).max(100_000).optional(),
+    /** A slug, a name, or a whole path — `Women > Accessories > Headbands & Wristbands` runs past a slug's 40. */
+    category: z.string().trim().min(1).max(160),
+    /**
+     * A sheet's Department column (D-127): the shelf is then looked for by
+     * name inside it, so "Men" + "Clothing" is Men's clothing and "Women" +
+     * "Clothing" is Women's. Without it, `category` is a slug — or a whole
+     * path, `Men > Clothing`.
+     */
+    department: z.string().trim().max(40).optional(),
+    /** "Also show in": places as the form sends them, or as a sheet writes them (`Sports > Running > Shoes`). */
+    alsoIn: z.array(z.union([placementBody, z.string().trim().min(1).max(160)])).max(10).optional(),
   })
   .strict();
 export type ItemImportRow = z.infer<typeof itemImportRow>;
@@ -224,8 +268,33 @@ export async function importItems(
   const seen = new Set<string>();
 
   for (const row of rows) {
-    const { line = null, ...item } = row;
-    const title = item.title.trim();
+    const { line = null, department, alsoIn: placesAsWritten, ...rest } = row;
+    const title = rest.title.trim();
+    // Where it goes, as a sheet says it (D-127): a department column, a path
+    // in the category column, or a plain slug — and the "also show in"
+    // places likewise. Resolved before anything else so the refusal names
+    // the place the operator typed.
+    let item: Omit<ItemImportRow, 'line' | 'department' | 'alsoIn'> & { alsoIn?: { category: string; subcategory?: string | null }[] };
+    try {
+      const shelf =
+        department || /[>›/]/.test(rest.category)
+          ? await placementFromPath(
+              [department, rest.category, rest.subcategory].filter((part): part is string => Boolean(part)).join(' > '),
+            )
+          : null;
+      const alsoIn =
+        placesAsWritten === undefined
+          ? undefined
+          : await Promise.all(placesAsWritten.map(place => (typeof place === 'string' ? placementFromPath(place) : place)));
+      item = {
+        ...rest,
+        ...(shelf ? { category: shelf.category, subcategory: shelf.subcategory } : {}),
+        ...(alsoIn === undefined ? {} : { alsoIn }),
+      };
+    } catch (error) {
+      failed.push({ line, title, reason: reasonOf(error) });
+      continue;
+    }
     const id = item.id ?? slugOfTitle(title);
     if (!/^[a-z0-9][a-z0-9-]{1,48}$/.test(id)) {
       failed.push({
@@ -268,6 +337,7 @@ export async function importItems(
         // operator is most likely to hit, and finding out on the second
         // press would defeat the point of the first.
         await assertShelf(withImages.category, withImages.subcategory ?? null);
+        if (withImages.alsoIn) await checkPlacements(withImages, withImages.alsoIn);
         assertSellable(withImages.paymentMode, modeBefore.get(id));
         if (known.has(id)) updated += 1;
         else created += 1;
@@ -308,6 +378,9 @@ export async function importItems(
 
 export const catalogueQuery = z.object({
   q: z.string().max(120).default(''),
+  /** Everything listed under one department (D-127). */
+  department: z.string().trim().min(1).max(40).optional(),
+  /** Listed on this shelf — filed on it or also listed there. */
   category: z.string().trim().min(1).max(40).optional(),
   paymentMode: z.enum(['coins', 'money', 'mixed', 'shop']).optional(),
   /** The shelf as a member sees it, or everything including what is retired. */
@@ -331,7 +404,13 @@ export async function listCatalogue(query: CatalogueQuery) {
     const like = new RegExp(trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
     filter.$or = [{ _id: like }, { title: like }, { tags: like }];
   }
-  if (query.category) filter.category = query.category;
+  const where: Record<string, unknown>[] = [];
+  if (query.category) where.push(listedOn(query.category));
+  if (query.department) {
+    const places = await departmentOfShelf();
+    where.push(listedOn([...places.entries()].filter(([, department]) => department === query.department).map(([slug]) => slug)));
+  }
+  if (where.length > 0) filter.$and = where;
   if (query.paymentMode === 'shop') filter.paymentMode = null;
   else if (query.paymentMode) filter.paymentMode = query.paymentMode;
   if (query.state === 'active') filter.active = true;
@@ -386,6 +465,8 @@ export async function listCatalogue(query: CatalogueQuery) {
       coinPriceSet: row.coinPrice != null,
       category: row.category,
       subcategory: row.subcategory ?? null,
+      /** The other places it is listed (D-127). */
+      alsoIn: (row.alsoIn ?? []).map(place => ({ category: place.category, subcategory: place.subcategory ?? null })),
       paymentMode: mode,
       /** The mode in force: the item's own, or the shop's where it has none — coins for everything while there is no gateway (D-109). */
       effectivePaymentMode: itemModeInForce(mode, config.commerce.paymentMode),
@@ -402,6 +483,12 @@ export async function listCatalogue(query: CatalogueQuery) {
       highlights: row.highlights ?? [],
       features: row.features ?? [],
       specs: row.specs ?? [],
+      handlingDays: row.handlingDays ?? 0,
+      sellerName: row.sellerName ?? null,
+      /** Null follows the shop's return window; 0 is "No return". */
+      returnDays: row.returnDays ?? null,
+      warranty: row.warranty?.summary ? { summary: row.warranty.summary, details: row.warranty.details ?? null } : null,
+      manufacturerInfo: row.manufacturerInfo ?? null,
       popularity: row.popularity ?? 0,
       rating: { average: row.ratingAverage ?? 0, count: row.ratingCount ?? 0 },
       stock: { onHand, lowStockAt, low: onHand > 0 && onHand <= lowStockAt, out: onHand === 0 },
@@ -436,6 +523,9 @@ export async function listCatalogue(query: CatalogueQuery) {
       coinShareMin: config.commerce.coinShareMin,
       coinShareMax: config.commerce.coinShareMax,
       currency: config.commerce.currency,
+      /** What a product with no figure of its own promises (D-130): the return days and the seller. */
+      returnWindowDays: config.commerce.returnWindowDays,
+      sellerName: config.commerce.sellerName?.trim() || config.support.company,
     },
     data: filtered,
     nextCursor: null,
@@ -456,6 +546,7 @@ export async function saveItem(actor: string, body: ItemBody) {
   // and the panel's dropdowns are a convenience, not a guarantee: this
   // route is also called by hand.
   await assertShelf(fields.category, fields.subcategory ?? null);
+  if (fields.alsoIn !== undefined) fields.alsoIn = await checkPlacements(fields, fields.alsoIn);
   const before = await ShopItemModel.findById(id).lean();
   assertSellable(fields.paymentMode, before?.paymentMode);
 
@@ -504,6 +595,13 @@ export async function patchItem(actor: string, id: string, body: ItemPatch) {
       fields.category ?? before.category,
       fields.subcategory !== undefined ? fields.subcategory : fields.category !== undefined ? null : before.subcategory,
     );
+  }
+
+  if (fields.alsoIn !== undefined) {
+    const category = fields.category ?? before.category;
+    const subcategory =
+      fields.subcategory !== undefined ? fields.subcategory : fields.category !== undefined ? null : before.subcategory;
+    fields.alsoIn = await checkPlacements({ category, subcategory }, fields.alsoIn);
   }
 
   // Moving an item to another shelf without naming a subcategory unfiles
@@ -568,7 +666,7 @@ const SOLD_STATUSES = ['placed', 'confirmed', 'shipped', 'delivered'];
 export async function itemInsight(id: string) {
   const { shop, item } = await getCatalogueItem(id);
 
-  const [sales, recent, reviews, spread, baskets, saves, trail] = await Promise.all([
+  const [sales, recent, reviews, spread, baskets, saves, trail, looks, asked] = await Promise.all([
     OrderModel.aggregate<{ _id: null; orders: number; units: number; goods: number; coinsUsed: number; moneyPaid: number }>([
       { $match: { 'items.itemId': id, status: { $in: SOLD_STATUSES } } },
       { $unwind: '$items' },
@@ -602,6 +700,14 @@ export async function itemInsight(id: string) {
     ]),
     WishlistModel.countDocuments({ itemId: id }),
     AuditLogModel.find({ subjectType: 'shop_item', subjectId: id }).sort({ createdAt: -1 }).limit(20).lean(),
+    ShopItemViewModel.aggregate<{ _id: null; members: number; views: number }>([
+      { $match: { itemId: id } },
+      { $group: { _id: null, members: { $sum: 1 }, views: { $sum: '$views' } } },
+    ]),
+    ShopQuestionModel.aggregate<{ _id: string; questions: number }>([
+      { $match: { itemId: id } },
+      { $group: { _id: '$status', questions: { $sum: 1 } } },
+    ]),
   ]);
 
   const memberIds = [...new Set([...recent.map(order => order.userId), ...reviews.map(review => review.userId)])];
@@ -670,6 +776,14 @@ export async function itemInsight(id: string) {
         createdAt: iso((review as { createdAt?: Date }).createdAt),
       })),
     },
+    /** Product-page opens by signed-in members over the last year (D-128). */
+    views: { members: looks[0]?.members ?? 0, views: looks[0]?.views ?? 0 },
+    /** Questions members asked on the product page, by where they stand (D-128). */
+    questions: {
+      pending: asked.find(row => row._id === 'pending')?.questions ?? 0,
+      answered: asked.find(row => row._id === 'answered')?.questions ?? 0,
+      rejected: asked.find(row => row._id === 'rejected')?.questions ?? 0,
+    },
     /** Who changed this item, and to what. */
     trail: trail.map(row => ({
       id: String(row._id),
@@ -718,6 +832,13 @@ export async function deleteItem(actor: string, id: string, note?: string) {
     CartModel.updateMany({ 'lines.itemId': id }, { $pull: { lines: { itemId: id } } }),
     WishlistModel.deleteMany({ itemId: id }),
     ReviewModel.deleteMany({ itemId: id }),
+    // Its questions, its views, and its place in a banner's aim (D-128).
+    ShopQuestionModel.deleteMany({ itemId: id }),
+    ShopItemViewModel.deleteMany({ itemId: id }),
+    ShopBannerModel.updateMany({ items: id }, { $pull: { items: id } }),
+    // Its review photos (D-130); an ad for it stops advertising anything and is switched off.
+    MediaModel.deleteMany({ kind: 'review', ref: id }),
+    ShopBannerModel.updateMany({ kind: 'ad', itemId: id }, { $set: { itemId: null, enabled: false } }),
   ]);
   await ShopInventoryModel.deleteOne({ _id: id });
   await ShopItemModel.deleteOne({ _id: id });

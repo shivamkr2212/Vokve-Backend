@@ -556,6 +556,27 @@ export const CONFIG_DEFAULTS = {
      */
     deliveryDaysMin: 4,
     deliveryDaysMax: 7,
+    /**
+     * Delivery times by where it goes (D-130): a PIN code that starts with
+     * one of a zone's prefixes is promised that zone's window instead of the
+     * two figures above — the product page's "Delivery by …" for the member's
+     * address and the window an order to it is placed with. First match
+     * wins; an empty list is one window for the whole country.
+     */
+    deliveryZones: [] as { name: string; pinPrefixes: string[]; daysMin: number; daysMax: number }[],
+    /**
+     * Who sells it, on the product page (D-130). Null is the company named on
+     * the panel's Contact & links (⚙ `support.company`); a product can name
+     * its own seller. The note is the line under the name.
+     */
+    sellerName: null as string | null,
+    sellerNote: 'Packed and shipped by VOKVE' as string | null,
+    /**
+     * What a product that cannot be returned says about it (D-130) — a
+     * product whose own return days are 0. Null leaves the line off and
+     * keeps the "No return" label.
+     */
+    noReturnNote: 'This item cannot be returned once delivered.' as string | null,
     /** The line under the shipping page's delivery preferences. Null hides it. */
     deliveryNotice: 'Delivery partners may call you for verification if needed.' as string | null,
     /**
@@ -1291,6 +1312,88 @@ export const CONFIG_DEFAULTS = {
     resumeAfterMinutes: 30,
     /** No pop-up in a member's first hours, while they are finding their way around. 0 is none. */
     newMemberQuietHours: 0,
+  },
+  /**
+   * Home, top to bottom (RULES P23): which blocks the app draws and in what
+   * order, and the heading over the ones that have one. Edited on the
+   * panel's App home page; no release moves a block.
+   *
+   * `title` is null for a block that carries its own heading (the step ring,
+   * the chart, the shortcuts, the water card); for a titled block, null means
+   * the heading shipped here. The ids are `APP_HOME_SECTION_IDS`, checked on
+   * every read — a list saved before a block existed is given it on read, in
+   * the place this list puts it (`homeLayoutOf`).
+   */
+  home: {
+    sections: [
+      { id: 'stepGoal', enabled: true, title: null },
+      { id: 'activity', enabled: true, title: null },
+      { id: 'savingFor', enabled: true, title: null },
+      { id: 'weeklySteps', enabled: true, title: null },
+      { id: 'quickActions', enabled: true, title: null },
+      { id: 'challenges', enabled: true, title: 'Your challenges' },
+      { id: 'foods', enabled: true, title: 'Recommended food' },
+      { id: 'hydration', enabled: true, title: null },
+      { id: 'products', enabled: true, title: 'Recommended products' },
+      { id: 'leaderboard', enabled: true, title: 'This week’s leaderboard' },
+      { id: 'motivation', enabled: true, title: null },
+    ] as { id: string; enabled: boolean; title: string | null }[],
+  },
+  /**
+   * A product page below the photos, the price and the pickers (RULES R21,
+   * D-128): which parts are drawn, in what order, under which headings —
+   * edited on the panel's Product page like Home's blocks are on App home.
+   * The ids are `PRODUCT_PAGE_SECTION_IDS`; a list saved before a part
+   * existed is given it on read, where this list puts it.
+   */
+  productPage: {
+    sections: [
+      { id: 'offers', enabled: true, title: null },
+      { id: 'delivery', enabled: true, title: 'Delivery details' },
+      { id: 'details', enabled: true, title: 'Product highlights' },
+      { id: 'priceDetails', enabled: true, title: 'Price details' },
+      { id: 'similar', enabled: true, title: 'Similar products' },
+      { id: 'ads', enabled: true, title: null },
+      { id: 'reviews', enabled: true, title: 'Ratings & reviews' },
+      { id: 'questions', enabled: true, title: 'Questions & answers' },
+      { id: 'promotions', enabled: true, title: null },
+      { id: 'moreForYou', enabled: true, title: 'More products for you' },
+      { id: 'recommended', enabled: true, title: 'Recommended for you' },
+      { id: 'recentlyViewed', enabled: true, title: 'Recently viewed' },
+    ] as { id: string; enabled: boolean; title: string | null }[],
+    /** The most products one shelf on the page carries. */
+    shelfLimit: 10,
+    /** Seconds a banner stays before the row moves on; 0 leaves it to the thumb. */
+    bannerSeconds: 4,
+    /** Answered questions and reviews shown before "See all". */
+    questionsShown: 3,
+    reviewsShown: 2,
+    /** How far back "Recently viewed" reaches. Views older than this are deleted. */
+    recentlyViewedDays: 90,
+    /**
+     * Photos with a review (D-130): how many one review may carry, how big
+     * each may be, and whether the team approves them on the panel's
+     * Reviews page before anyone else sees them. The writer always sees
+     * their own, marked as waiting.
+     */
+    reviewPhotosMax: 5,
+    reviewPhotoMaxKb: 1024,
+    reviewPhotosNeedApproval: true,
+  },
+  /**
+   * Sponsored products in the shop (D-130): ad banners between the shop's
+   * rows, every few products in a list or a search, and as a part of the
+   * product page. Each ad is made on the panel's Product page — a picture,
+   * or a product drawn as its own ad — with where it shows. `gridEvery` is
+   * how many products a list shows between two ads (even, so a row of two
+   * is never split); `perList` the most ads one list or row turns through.
+   */
+  shopAds: {
+    enabled: true,
+    label: 'Sponsored',
+    gridEvery: 6,
+    perList: 3,
+    seconds: 5,
   },
 };
 

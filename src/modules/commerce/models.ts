@@ -35,6 +35,14 @@ const shopCategoryDocument = new Schema(
     sort: { type: Number, default: 0 },
     /** Off the shelf: the app is not told about it, and nothing new may be filed under it. */
     active: { type: Boolean, default: true },
+    /**
+     * The department it hangs under — Men, Women, Kids, Sports — as the
+     * slug of a `shop_departments` row; null for a shelf nobody has placed
+     * yet, which the app lists under "More" rather than losing (D-127).
+     */
+    department: { type: String, default: null },
+    /** A square photo for its tile, from the image library; null draws the icon. */
+    imageUrl: { type: String, default: null },
     subcategories: {
       type: [
         {
@@ -52,6 +60,36 @@ const shopCategoryDocument = new Schema(
 );
 shopCategoryDocument.index({ active: 1, sort: 1 });
 export const ShopCategoryModel = model('ShopCategory', shopCategoryDocument);
+
+/**
+ * The top of the shop's tree (RULES R9, D-127): Men, Women, Kids, Sports —
+ * what a shopper picks before they pick a shelf.
+ *
+ * A collection of its own rather than shelves with a parent, because the
+ * two are never the same kind of thing: an item is filed on a shelf and
+ * never on a department, and every query that reads shelves would
+ * otherwise have to step round the rows that are not shelves. A department
+ * holds shelves; a shelf holds subcategories; an item sits on one shelf
+ * and may be listed on others (`alsoIn`).
+ */
+const shopDepartmentDocument = new Schema(
+  {
+    /** The slug a shelf's `department` carries. Fixed once created. */
+    _id: { type: String, required: true },
+    name: { type: String, required: true },
+    description: { type: String, default: '' },
+    /** A key from `shopCategoryIconSchema`, checked where it is written. */
+    icon: { type: String, default: 'category' },
+    /** A square photo for its tile, from the image library; null draws the icon. */
+    imageUrl: { type: String, default: null },
+    sort: { type: Number, default: 0 },
+    /** Off: the app is not told about it, and its shelves read as unplaced. */
+    active: { type: Boolean, default: true },
+  },
+  { timestamps: true, collection: 'shop_departments' },
+);
+shopDepartmentDocument.index({ active: 1, sort: 1 });
+export const ShopDepartmentModel = model('ShopDepartment', shopDepartmentDocument);
 
 /** The catalogue (ARCHITECTURE §6 commerce). `_id` is the slug the client already keys on. */
 const shopItemSchema = new Schema(
@@ -78,6 +116,17 @@ const shopItemSchema = new Schema(
     paymentMode: { type: String, default: null },
     featured: { type: Boolean, default: false },
     subcategory: { type: String, default: null },
+    /**
+     * The other places it is listed (D-127): a men's running tee lives on
+     * Men › Clothing › T-shirts and is also found under Sports › Running.
+     * The item is still one row with one stock count; these are only more
+     * doors to it. `category`/`subcategory` above stay the main place — the
+     * one the product page's trail names and the panel files it under.
+     */
+    alsoIn: {
+      type: [{ _id: false, category: { type: String, required: true }, subcategory: { type: String, default: null } }],
+      default: [],
+    },
     tags: { type: [String], default: [] },
     /** The sizes it comes in; empty for one-size. A line records the one chosen. */
     sizes: { type: [String], default: [] },
@@ -90,6 +139,34 @@ const shopItemSchema = new Schema(
     highlights: { type: [{ _id: false, icon: String, label: String, value: String }], default: [] },
     features: { type: [{ _id: false, icon: String, title: String, caption: String }], default: [] },
     specs: { type: [{ _id: false, icon: String, label: String, value: String }], default: [] },
+    /**
+     * The promises around it (D-130). `handlingDays` is added to the delivery
+     * window for a product that takes longer to send; `sellerName` replaces
+     * the shop's seller; `returnDays` null follows ⚙ `commerce.returnWindowDays`
+     * and 0 is "No return"; `warranty` null is none.
+     */
+    handlingDays: { type: Number, default: 0, min: 0 },
+    sellerName: { type: String, default: null },
+    returnDays: { type: Number, default: null, min: 0 },
+    warranty: {
+      type: new Schema({ summary: { type: String, required: true }, details: { type: String, default: null } }, { _id: false }),
+      default: null,
+    },
+    /** Maker, packer, importer, origin, generic name, net quantity — "All details" (D-130). */
+    manufacturerInfo: {
+      type: new Schema(
+        {
+          manufacturer: { type: String, default: null },
+          packer: { type: String, default: null },
+          importer: { type: String, default: null },
+          countryOfOrigin: { type: String, default: null },
+          genericName: { type: String, default: null },
+          netQuantity: { type: String, default: null },
+        },
+        { _id: false },
+      ),
+      default: null,
+    },
     /** What "popular" sorts by: orders placed, bumped by fulfilment; seeded with a starting figure. */
     popularity: { type: Number, default: 0 },
     /** Denormalised from `reviews` on every write, so a list never joins them (RULES R15). */
@@ -103,6 +180,7 @@ const shopItemSchema = new Schema(
   { timestamps: true, collection: 'shop_items' },
 );
 shopItemSchema.index({ active: 1, category: 1, sort: 1 });
+shopItemSchema.index({ active: 1, 'alsoIn.category': 1 });
 shopItemSchema.index({ active: 1, popularity: -1 });
 shopItemSchema.index({ active: 1, price: 1 });
 export const ShopItemModel = model('ShopItem', shopItemSchema);
@@ -173,9 +251,19 @@ const reviewSchema = new Schema(
     title: { type: String, default: null },
     body: { type: String, required: true },
     verified: { type: Boolean, default: false },
+    /**
+     * Photos with it (D-130): media ids in `media` (kind `review`), each
+     * approved, waiting, or not published. Only approved ones reach other
+     * members; the bytes of a rejected one are deleted.
+     */
+    photos: {
+      type: [{ _id: false, id: { type: String, required: true }, status: { type: String, enum: ['approved', 'pending', 'rejected'], default: 'pending' }, at: { type: Date, default: Date.now } }],
+      default: [],
+    },
   },
   { timestamps: true, collection: 'reviews' },
 );
+reviewSchema.index({ 'photos.status': 1, updatedAt: -1 });
 reviewSchema.index({ itemId: 1, userId: 1 }, { unique: true });
 reviewSchema.index({ itemId: 1, createdAt: -1 });
 reviewSchema.index({ itemId: 1, rating: -1, createdAt: -1 });
@@ -278,6 +366,8 @@ const orderSchema = new Schema(
       color: { type: String, default: null },
       price: { type: Number, required: true, min: 1 },
       mrp: { type: Number, default: null },
+      /** The product's own return days when it was ordered (D-130); absent where it followed the shop's. */
+      returnDays: { type: Number, default: undefined },
       /** What this line was paid with (RULES R11), as the till split it. */
       coinsUsed: { type: Number, default: 0 },
       coinsValue: { type: Number, default: 0 },
@@ -421,3 +511,97 @@ const deliveryPreferencesSchema = new Schema(
   { timestamps: true, collection: 'delivery_preferences' },
 );
 export const DeliveryPreferencesModel = model('DeliveryPreferences', deliveryPreferencesSchema);
+
+/**
+ * Banners on product pages (RULES R21, D-128): an offer or a promotion, a
+ * picture or words on a coloured card, shown on every product or only on
+ * some — a department's, a shelf's, a list of items. Ordered by `priority`,
+ * higher first; scheduled by `startsAt`/`endsAt`. `shown` counts the times
+ * a page was handed it, `taps` the taps reported back.
+ */
+const shopBannerSchema = new Schema(
+  {
+    _id: { type: String, required: true },
+    /** Only the team sees it. */
+    name: { type: String, required: true },
+    /** `ad` is a sponsored product (D-130), shown where `placements` say rather than in a banner row. */
+    kind: { type: String, enum: ['offer', 'promotion', 'ad'], required: true },
+    enabled: { type: Boolean, default: true },
+    /** The product an ad advertises; null for an ad for no one product. */
+    itemId: { type: String, default: null },
+    /** Where an ad shows: `shop`, `browse`, `search`, `product`. Empty on the banner rows. */
+    placements: { type: [String], default: [] },
+    priority: { type: Number, default: 0 },
+    imageUrl: { type: String, default: null },
+    title: { type: String, default: null },
+    subtitle: { type: String, default: null },
+    ctaLabel: { type: String, default: null },
+    couponCode: { type: String, default: null },
+    link: { type: String, default: null },
+    tone: { type: String, enum: ['brand', 'accent', 'success', 'dark'], default: 'brand' },
+    /** Where it shows. All three empty is every product; otherwise a product matching any one. */
+    departments: { type: [String], default: [] },
+    categories: { type: [String], default: [] },
+    items: { type: [String], default: [] },
+    startsAt: { type: Date, default: null },
+    endsAt: { type: Date, default: null },
+    counters: {
+      shown: { type: Number, default: 0 },
+      taps: { type: Number, default: 0 },
+    },
+    createdBy: { type: String, default: null },
+    updatedBy: { type: String, default: null },
+  },
+  { timestamps: true, collection: 'shop_banners', versionKey: false },
+);
+shopBannerSchema.index({ enabled: 1, kind: 1, priority: -1 });
+export const ShopBannerModel = model('ShopBanner', shopBannerSchema);
+
+/**
+ * Questions about a product (RULES R22, D-128). A member asks; the team
+ * answers from the panel, and only then is it public. `authorName` is the
+ * asker's first name at the time, like a review's.
+ */
+const shopQuestionSchema = new Schema(
+  {
+    _id: { type: String, required: true },
+    itemId: { type: String, required: true },
+    /** Null for one the team wrote itself — a product's own FAQ. */
+    userId: { type: String, default: null },
+    authorName: { type: String, required: true },
+    question: { type: String, required: true },
+    status: { type: String, enum: ['pending', 'answered', 'rejected'], default: 'pending' },
+    answer: { type: String, default: null },
+    answeredBy: { type: String, default: null },
+    answeredAt: { type: Date, default: null },
+    /** The staff account behind the answer, for the audit trail; never sent to the app. */
+    answeredByStaff: { type: String, default: null },
+  },
+  { timestamps: true, collection: 'shop_questions', versionKey: false },
+);
+shopQuestionSchema.index({ itemId: 1, status: 1, answeredAt: -1 });
+shopQuestionSchema.index({ status: 1, createdAt: 1 });
+shopQuestionSchema.index({ userId: 1, itemId: 1 });
+export const ShopQuestionModel = model('ShopQuestion', shopQuestionSchema);
+
+/**
+ * What a member opened in the shop (RULES R21): one row per member per
+ * item, `_id` `${userId}:${itemId}`, moved to the top on every open. Read
+ * back as "Recently viewed", and by the panel as a product's views. Rows
+ * expire after a year whatever ⚙ `productPage.recentlyViewedDays` says;
+ * the setting decides how far back the shelf reads.
+ */
+const shopItemViewSchema = new Schema(
+  {
+    _id: { type: String, required: true },
+    userId: { type: String, required: true },
+    itemId: { type: String, required: true },
+    viewedAt: { type: Date, required: true },
+    views: { type: Number, default: 0 },
+  },
+  { collection: 'shop_item_views', versionKey: false },
+);
+shopItemViewSchema.index({ userId: 1, viewedAt: -1 });
+shopItemViewSchema.index({ itemId: 1 });
+shopItemViewSchema.index({ viewedAt: 1 }, { expireAfterSeconds: 365 * 24 * 3600 });
+export const ShopItemViewModel = model('ShopItemView', shopItemViewSchema);

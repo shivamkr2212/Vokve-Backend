@@ -151,7 +151,7 @@ describe('commerce: catalogue, config and addresses', () => {
     const session = await signUpAndRegister();
     const res = await request(app).get('/v1/shop/categories').set(authed(session));
     const byName = Object.fromEntries(res.body.data.map((c: { category: string }) => [c.category, c]));
-    expect(Object.keys(byName).sort()).toEqual(['accessories', 'clothing', 'gym', 'sports']);
+    expect(Object.keys(byName)).toEqual(expect.arrayContaining(['accessories', 'clothing', 'gym', 'sports']));
     expect(byName.clothing.count).toBe(8);
     expect(byName.clothing.subcategories[0]).toEqual({ name: 'T-shirts', count: 2 });
 
@@ -1146,7 +1146,7 @@ describe('commerce: coupons (RULES R16)', () => {
     await setCommerce({ paymentMode: 'coins' });
     await CouponModel.create({ _id: 'COINS100', title: '₹100 off', kind: 'flat', value: 10_000 });
     const q = (await request(app).post('/v1/checkout/quote').set(authed(b.session)).send({ lines: [{ itemId: 'cap', quantity: 1 }], couponCode: 'coins100' })).body;
-    expect(q.inCoins).toEqual({ goods: 1796, discount: 400, shipping: 196, total: 1592 });
+    expect(q.inCoins).toEqual({ mrp: 2396, goods: 1796, discount: 400, shipping: 196, total: 1592 });
     expect(q).toMatchObject({ coinsMin: 1592, payable: 0, coupon: { code: 'COINS100', discount: 10_000 } });
   });
 });

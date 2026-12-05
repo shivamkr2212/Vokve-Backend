@@ -3,9 +3,19 @@ import { getConfig } from '../../config/remote.js';
 import { Errors } from '../../lib/errors.js';
 import { shopModeInForce } from '../../lib/payments.js';
 import { shopCategoryIconSchema } from '../../contracts/index.js';
-import { CartModel, OrderModel, ShopCategoryModel, ShopInventoryModel, ShopItemModel, WishlistModel } from '../commerce/models.js';
-import { ensureShelves, slugifyShelf, type Shelf } from '../commerce/shelves.js';
+import {
+  CartModel,
+  OrderModel,
+  ShopCategoryModel,
+  ShopDepartmentModel,
+  ShopInventoryModel,
+  ShopItemModel,
+  WishlistModel,
+} from '../commerce/models.js';
+import { ensureShelves, listDepartmentRows, placementsOf, slugifyShelf, type Shelf } from '../commerce/shelves.js';
+import { STARTER_TREE } from '../commerce/starterTree.js';
 import { AuditLogModel } from '../platform/models.js';
+import { mediaByName, nameKeyOf } from './media.service.js';
 
 /**
  * The shelves, and everything an operator does to them (RULES R1, R9).
@@ -75,6 +85,39 @@ export async function assertShelf(category: string, subcategory?: string | null)
   }
 }
 
+/** The department by that slug, or a 422 naming the ones there are (D-127). */
+export async function assertDepartment(slug: string): Promise<void> {
+  const departments = await listDepartmentRows();
+  if (!departments.some(row => row._id === slug)) {
+    throw Errors.validation({
+      department: `There is no “${slug}” department. ${
+        departments.length > 0 ? `The departments are: ${departments.map(row => row._id).join(', ')}.` : 'Add one on Categories first.'
+      }`,
+    });
+  }
+}
+
+/**
+ * A tile's photo as the operator gave it: a full address passes through,
+ * and anything else is a name in the image library (`men-tile`,
+ * `men-tile.jpg`, `tiles/men-tile.jpg` are one) — the same way a product
+ * sheet names its pictures (RULES R18). A name the library has never heard
+ * of is refused rather than drawing a broken tile.
+ */
+export async function resolveTileImage(value: string | null | undefined): Promise<string | null | undefined> {
+  if (value === undefined) return undefined;
+  const trimmed = (value ?? '').trim();
+  if (!trimmed) return null;
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  const url = (await mediaByName()).get(nameKeyOf(trimmed));
+  if (!url) {
+    throw Errors.validation({
+      imageUrl: `No uploaded image called “${trimmed}”. Upload it in Images first, or paste the picture's full address.`,
+    });
+  }
+  return url;
+}
+
 /**
  * Every shelf with what it is actually carrying, and every subcategory
  * under it.
@@ -86,11 +129,12 @@ export async function assertShelf(category: string, subcategory?: string | null)
  */
 export async function listCategories() {
   const config = await getConfig();
-  const [shelves, items, stock, sold, saved, baskets] = await Promise.all([
+  const [shelves, departments, items, stock, sold, saved, baskets] = await Promise.all([
     ensureShelves(),
+    listDepartmentRows(),
     ShopItemModel.find(
       {},
-      { title: 1, price: 1, category: 1, subcategory: 1, active: 1, ratingAverage: 1, ratingCount: 1, popularity: 1 },
+      { title: 1, price: 1, category: 1, subcategory: 1, alsoIn: 1, active: 1, ratingAverage: 1, ratingCount: 1, popularity: 1 },
     ).lean(),
     ShopInventoryModel.find({}).lean(),
     OrderModel.aggregate<Sold>([
@@ -174,8 +218,17 @@ export async function listCategories() {
     };
   };
 
+  /** Items listed on a shelf (or one of its names) from somewhere else — `alsoIn` (D-127). */
+  const listedHere = (slug: string, name?: string) =>
+    items.filter(
+      row =>
+        row.category !== slug &&
+        (row.alsoIn ?? []).some(place => place.category === slug && (name === undefined || place.subcategory === name)),
+    ).length;
+
   const data = shelves.map(shelf => {
     const mine = items.filter(row => row.category === shelf._id);
+    const department = departments.find(row => row._id === shelf.department) ?? null;
     return {
       /** The slug, which is what an item carries and what a filter sends. */
       category: shelf._id,
@@ -185,15 +238,46 @@ export async function listCategories() {
       sort: shelf.sort,
       /** A retired shelf is kept off the app: nothing on it is listed. */
       shelfActive: shelf.active,
+      /** The department it hangs under, or null while nobody has placed it (D-127). */
+      department: department?._id ?? null,
+      /**
+       * How an operator tells shelves apart: Men, Women and Kids each have a
+       * "Clothing", so a dropdown reads "Men › Clothing" (D-127).
+       */
+      path: department ? `${department.name} › ${shelf.name}` : shelf.name,
+      imageUrl: shelf.imageUrl,
       ...measure(mine),
+      /** Items filed elsewhere and also listed here; the measures above are of what is filed here. */
+      alsoListed: listedHere(shelf._id),
       subcategories: shelf.subcategories.map(sub => ({
         name: sub.name,
         sort: sub.sort,
         subActive: sub.active,
         ...measure(mine.filter(row => row.subcategory === sub.name)),
+        alsoListed: listedHere(shelf._id, sub.name),
       })),
       /** Items on this shelf filed under no subcategory at all. */
       unfiled: mine.filter(row => !row.subcategory).length,
+    };
+  });
+
+  /**
+   * The top of the tree, each with what is found under it: every item
+   * listed on any of its shelves, once (D-127).
+   */
+  const tree = departments.map(department => {
+    const shelvesUnder = data.filter(shelf => shelf.department === department._id).map(shelf => shelf.category);
+    const under = items.filter(row => placementsOf(row).some(place => shelvesUnder.includes(place.category)));
+    return {
+      department: department._id,
+      name: department.name,
+      description: department.description,
+      icon: department.icon,
+      imageUrl: department.imageUrl,
+      sort: department.sort,
+      departmentActive: department.active,
+      shelves: shelvesUnder,
+      ...measure(under),
     };
   });
 
@@ -206,6 +290,10 @@ export async function listCategories() {
       currency: config.commerce.currency,
     },
     totals: measure(items),
+    /** Men, Women, Kids, Sports — what the shelves hang under (D-127). */
+    departments: tree,
+    /** Shelves under no department: the app lists them under "More". */
+    unplaced: data.filter(shelf => shelf.department === null).map(shelf => shelf.category),
     data,
     nextCursor: null,
   };
@@ -223,6 +311,10 @@ export const categoryBody = z
     icon: z.enum(ICONS).optional(),
     sort: z.number().int().min(-10_000).max(10_000).optional(),
     active: z.boolean().optional(),
+    /** The department it hangs under — Men, Women, Kids, Sports — or null to leave it unplaced (D-127). */
+    department: z.string().trim().max(40).nullable().optional(),
+    /** A library image name or a full address for its tile; null or empty draws the icon. */
+    imageUrl: z.string().trim().max(500).nullable().optional(),
     note: z.string().trim().max(300).optional(),
   })
   .strict();
@@ -242,6 +334,9 @@ export async function createCategory(actor: string, body: CategoryBody) {
   if (shelves.some(shelf => shelf._id === slug)) {
     throw Errors.validation({ slug: `There is already a “${slug}” shelf — ${shelves.find(shelf => shelf._id === slug)!.name}.` });
   }
+  const department = body.department ? body.department : null;
+  if (department) await assertDepartment(department);
+  const imageUrl = (await resolveTileImage(body.imageUrl)) ?? null;
 
   await ShopCategoryModel.create({
     _id: slug,
@@ -252,12 +347,15 @@ export async function createCategory(actor: string, body: CategoryBody) {
     // reshuffles the shelves a member already knows.
     sort: body.sort ?? shelves.reduce((top, shelf) => Math.max(top, shelf.sort), 0) + 1,
     active: body.active ?? true,
+    department,
+    imageUrl,
     subcategories: [],
   });
 
   await AuditLogModel.create({
     actorType: 'admin', actorId: actor, action: 'shop.category_created', subjectType: 'shop_category', subjectId: slug,
-    before: null, after: { slug, name: body.name, icon: body.icon ?? 'category', active: body.active ?? true, note: body.note ?? null },
+    before: null,
+    after: { slug, name: body.name, icon: body.icon ?? 'category', active: body.active ?? true, department, note: body.note ?? null },
   });
 
   return { created: true, slug, ...(await listCategories()) };
@@ -274,13 +372,17 @@ export async function updateCategory(actor: string, slug: string, body: Category
   const before = await shelfOr404(slug);
   const { note, ...fields } = body;
   if (Object.keys(fields).length === 0) throw Errors.validation({ name: 'Nothing to change.' });
+  if (fields.department === '') fields.department = null;
+  if (fields.department) await assertDepartment(fields.department);
+  const imageUrl = await resolveTileImage(fields.imageUrl);
+  const set = { ...fields, ...(imageUrl === undefined ? {} : { imageUrl }) };
 
-  await ShopCategoryModel.updateOne({ _id: slug }, { $set: fields });
+  await ShopCategoryModel.updateOne({ _id: slug }, { $set: set });
 
   await AuditLogModel.create({
     actorType: 'admin', actorId: actor, action: 'shop.category_updated', subjectType: 'shop_category', subjectId: slug,
-    before: { name: before.name, icon: before.icon, sort: before.sort, active: before.active },
-    after: { ...fields, note: note ?? null },
+    before: { name: before.name, icon: before.icon, sort: before.sort, active: before.active, department: before.department },
+    after: { ...set, note: note ?? null },
   });
 
   return listCategories();
@@ -321,12 +423,17 @@ export async function deleteCategory(actor: string, slug: string, body: Category
   }
 
   const moved = holding > 0 ? await ShopItemModel.updateMany({ category: slug }, { $set: { category: moveTo, subcategory: null } }) : null;
+  // The other doors onto it close with it (D-127): an item listed here from
+  // its own shelf stays on that shelf and simply stops being listed here.
+  // One moved onto `moveTo` that was also listed there is listed once.
+  const unlisted = await ShopItemModel.updateMany({ 'alsoIn.category': slug }, { $pull: { alsoIn: { category: slug } } });
+  if (moveTo !== null) await ShopItemModel.updateMany({ category: moveTo }, { $pull: { alsoIn: { category: moveTo, subcategory: null } } });
   await ShopCategoryModel.deleteOne({ _id: slug });
 
   await AuditLogModel.create({
     actorType: 'admin', actorId: actor, action: 'shop.category_deleted', subjectType: 'shop_category', subjectId: slug,
     before: { name: shelf.name, icon: shelf.icon, subcategories: shelf.subcategories.map(sub => sub.name), items: holding },
-    after: { deleted: true, movedTo: moveTo, items: moved?.modifiedCount ?? 0, note: body.note ?? null },
+    after: { deleted: true, movedTo: moveTo, items: moved?.modifiedCount ?? 0, unlisted: unlisted.modifiedCount ?? 0, note: body.note ?? null },
   });
 
   return {
@@ -383,7 +490,16 @@ export async function reorderCategory(actor: string, slug: string, body: Reorder
   const index = shelves.findIndex(shelf => shelf._id === slug);
   if (index === -1) throw Errors.notFound(`A “${slug}” shelf`);
 
-  const order = reordered(shelves, index, body.direction);
+  // One place among its own department's shelves, which is the row a member
+  // sees it in (D-127): swapping it with whichever shelf happens to sit next
+  // to it in the whole list would, across a department boundary, change
+  // nothing anybody can see. The whole list is still renumbered 1 … n.
+  const department = shelves[index].department;
+  const siblings = shelves.flatMap((shelf, at) => (shelf.department === department ? [at] : []));
+  const position = siblings.indexOf(index);
+  const other = siblings[body.direction === 'up' ? position - 1 : position + 1];
+  const order = [...shelves];
+  if (other !== undefined) [order[index], order[other]] = [order[other], order[index]];
   // Only the rows whose number actually changed, so an audit row and a write
   // are not spent on four shelves to move one.
   const writes = order
@@ -434,6 +550,19 @@ export async function reorderSubcategory(actor: string, slug: string, name: stri
 }
 
 // ─── The subcategories under them ──────────────────────────────────────────
+
+/**
+ * The other half of renaming a subcategory (D-127): items filed elsewhere
+ * and *listed* under the old name follow it too, or a rename would quietly
+ * drop them off the page. `to: null` lists them on the shelf with no name.
+ */
+async function renameListings(slug: string, from: string, to: string | null): Promise<void> {
+  await ShopItemModel.updateMany(
+    { alsoIn: { $elemMatch: { category: slug, subcategory: from } } },
+    { $set: { 'alsoIn.$[place].subcategory': to } },
+    { arrayFilters: [{ 'place.category': slug, 'place.subcategory': from }] },
+  );
+}
 
 export const subcategoryCreateBody = z
   .object({
@@ -504,6 +633,7 @@ export async function updateSubcategory(actor: string, slug: string, from: strin
   if (to !== current.name) {
     const result = await ShopItemModel.updateMany({ category: slug, subcategory: current.name }, { $set: { subcategory: to } });
     moved = result.modifiedCount ?? 0;
+    await renameListings(slug, current.name, to);
     if (merging) {
       // Two rows for one name would show the shelf twice and give the item
       // form two identical options, so the one being renamed goes.
@@ -568,6 +698,7 @@ export async function deleteSubcategory(actor: string, slug: string, name: strin
   }
 
   const result = await ShopItemModel.updateMany({ category: slug, subcategory: current.name }, { $set: { subcategory: to } });
+  await renameListings(slug, current.name, to);
   await ShopCategoryModel.updateOne({ _id: slug }, { $pull: { subcategories: { name: current.name } } });
 
   await AuditLogModel.create({
@@ -621,6 +752,7 @@ export async function renameSubcategory(actor: string, body: SubcategoryBody) {
     { category: body.category, subcategory: body.from },
     { $set: { subcategory: to } },
   );
+  await renameListings(body.category, body.from, to);
 
   // The shelf's own list has to follow the items, or the item form would go
   // on offering a name nothing is filed under.
@@ -693,4 +825,279 @@ export async function recategoriseItems(actor: string, body: RecategoriseBody) {
     missing,
     ...(await listCategories()),
   };
+}
+
+// ─── Departments: the top of the tree (D-127) ──────────────────────────────
+
+const SLUG = /^[a-z0-9][a-z0-9-]{1,39}$/;
+
+export const departmentBody = z
+  .object({
+    /** The slug a shelf's `department` carries. Derived from the name when left out, and fixed once created. */
+    slug: z.string().trim().regex(SLUG, 'A slug looks like men or all-sports').optional(),
+    /** What a member reads on the tab: "Men", "Women", "Kids", "Sports". */
+    name: z.string().trim().min(1).max(40),
+    description: z.string().trim().max(300).optional(),
+    icon: z.enum(ICONS).optional(),
+    /** A library image name or a full address for its tile; null or empty draws the icon. */
+    imageUrl: z.string().trim().max(500).nullable().optional(),
+    sort: z.number().int().min(-10_000).max(10_000).optional(),
+    active: z.boolean().optional(),
+    note: z.string().trim().max(300).optional(),
+  })
+  .strict();
+export type DepartmentBody = z.infer<typeof departmentBody>;
+
+/** Everything but the slug: a department is renamed, never re-keyed — its shelves carry the slug. */
+export const departmentPatch = departmentBody.partial().omit({ slug: true }).strict();
+export type DepartmentPatch = z.infer<typeof departmentPatch>;
+
+async function departmentOr404(slug: string) {
+  const row = (await listDepartmentRows()).find(entry => entry._id === slug);
+  if (!row) throw Errors.notFound(`A “${slug}” department`);
+  return row;
+}
+
+/** Adds a department. Last in the row unless somebody says otherwise. */
+export async function createDepartment(actor: string, body: DepartmentBody) {
+  const slug = body.slug ?? slugifyShelf(body.name);
+  if (!SLUG.test(slug)) throw Errors.validation({ slug: `“${body.name}” does not make a slug — give one, like all-sports.` });
+  const departments = await listDepartmentRows();
+  const taken = departments.find(row => row._id === slug || sameName(row.name, body.name));
+  if (taken) throw Errors.validation({ name: `There is already a department called ${taken.name} (${taken._id}).` });
+
+  const row = {
+    _id: slug,
+    name: body.name,
+    description: body.description ?? '',
+    icon: body.icon ?? 'category',
+    imageUrl: (await resolveTileImage(body.imageUrl)) ?? null,
+    sort: body.sort ?? departments.reduce((top, entry) => Math.max(top, entry.sort), 0) + 1,
+    active: body.active ?? true,
+  };
+  await ShopDepartmentModel.create(row);
+  await AuditLogModel.create({
+    actorType: 'admin', actorId: actor, action: 'shop.department_created', subjectType: 'shop_department', subjectId: slug,
+    before: null, after: { ...row, note: body.note ?? null },
+  });
+  return { created: true, slug, ...(await listCategories()) };
+}
+
+/** Renames a department, changes its tile, or takes it off the app (its shelves then read as unplaced). */
+export async function updateDepartment(actor: string, slug: string, body: DepartmentPatch) {
+  const before = await departmentOr404(slug);
+  const { note, ...fields } = body;
+  if (Object.keys(fields).length === 0) throw Errors.validation({ name: 'Nothing to change.' });
+  if (fields.name && !sameName(fields.name, before.name)) {
+    const clash = (await listDepartmentRows()).find(row => row._id !== slug && sameName(row.name, fields.name!));
+    if (clash) throw Errors.validation({ name: `There is already a department called ${clash.name}.` });
+  }
+  const imageUrl = await resolveTileImage(fields.imageUrl);
+  const set = { ...fields, ...(imageUrl === undefined ? {} : { imageUrl }) };
+  await ShopDepartmentModel.updateOne({ _id: slug }, { $set: set });
+  await AuditLogModel.create({
+    actorType: 'admin', actorId: actor, action: 'shop.department_updated', subjectType: 'shop_department', subjectId: slug,
+    before: { name: before.name, icon: before.icon, sort: before.sort, active: before.active, imageUrl: before.imageUrl },
+    after: { ...set, note: note ?? null },
+  });
+  return listCategories();
+}
+
+export const departmentDeleteBody = z
+  .object({
+    /** The department its shelves move under; null or absent leaves them unplaced ("More" in the app). */
+    moveTo: z.string().trim().max(40).nullable().optional(),
+    note: z.string().trim().max(300).optional(),
+  })
+  .strict();
+export type DepartmentDeleteBody = z.infer<typeof departmentDeleteBody>;
+
+/**
+ * Deletes a department.
+ *
+ * Nothing is filed on a department — items sit on shelves — so there is no
+ * item to strand: its shelves either move under `moveTo` or are left
+ * unplaced, which the app still lists (under "More") rather than hiding.
+ */
+export async function deleteDepartment(actor: string, slug: string, body: DepartmentDeleteBody) {
+  const before = await departmentOr404(slug);
+  const moveTo = body.moveTo ? body.moveTo : null;
+  if (moveTo === slug) throw Errors.validation({ moveTo: 'They cannot move to the department being deleted.' });
+  if (moveTo) await departmentOr404(moveTo);
+
+  const moved = await ShopCategoryModel.updateMany({ department: slug }, { $set: { department: moveTo } });
+  await ShopDepartmentModel.deleteOne({ _id: slug });
+  await AuditLogModel.create({
+    actorType: 'admin', actorId: actor, action: 'shop.department_deleted', subjectType: 'shop_department', subjectId: slug,
+    before: { name: before.name, icon: before.icon },
+    after: { deleted: true, movedTo: moveTo, shelves: moved.modifiedCount ?? 0, note: body.note ?? null },
+  });
+  return { deleted: true, moved: moved.modifiedCount ?? 0, movedTo: moveTo, ...(await listCategories()) };
+}
+
+/** Moves a department one place along the row of tabs; the row is renumbered 1 … n. */
+export async function reorderDepartment(actor: string, slug: string, body: ReorderBody) {
+  const departments = await listDepartmentRows();
+  const index = departments.findIndex(row => row._id === slug);
+  if (index === -1) throw Errors.notFound(`A “${slug}” department`);
+  const order = reordered(departments, index, body.direction);
+  await Promise.all(
+    order.map((row, position) =>
+      row.sort === position + 1 ? null : ShopDepartmentModel.updateOne({ _id: row._id }, { $set: { sort: position + 1 } }),
+    ),
+  );
+  await AuditLogModel.create({
+    actorType: 'admin', actorId: actor, action: 'shop.department_reordered', subjectType: 'shop_department', subjectId: slug,
+    before: { position: index + 1, order: departments.map(row => row._id) },
+    after: { position: order.findIndex(row => row._id === slug) + 1, order: order.map(row => row._id), note: body.note ?? null },
+  });
+  return listCategories();
+}
+
+export const starterBody = z.object({ note: z.string().trim().max(300).optional() }).strict();
+export type StarterBody = z.infer<typeof starterBody>;
+
+/**
+ * Writes the standard tree (`STARTER_TREE`) where it is missing.
+ *
+ * Additive and safe to press twice: a department is matched by slug or by
+ * name, a shelf by slug or by its name inside that department, a
+ * subcategory by name — and only what matches nothing is created. Nothing
+ * is renamed, moved, retired or deleted, so a shop an operator has already
+ * arranged keeps every choice they made. Items are never touched: filing
+ * them into the new shelves is the operator's call (the product form, the
+ * bulk move, or a sheet with a Department column).
+ */
+export async function applyStarterTree(actor: string, body: StarterBody) {
+  const [departments, shelves] = await Promise.all([listDepartmentRows(), ensureShelves()]);
+  let departmentSort = departments.reduce((top, row) => Math.max(top, row.sort), 0);
+  let shelfSort = shelves.reduce((top, row) => Math.max(top, row.sort), 0);
+  const created = { departments: 0, shelves: 0, subcategories: 0 };
+
+  for (const starter of STARTER_TREE) {
+    let department = departments.find(row => row._id === starter.slug || sameName(row.name, starter.name));
+    if (!department) {
+      departmentSort += 1;
+      const row = {
+        _id: starter.slug, name: starter.name, description: starter.description, icon: starter.icon,
+        imageUrl: null, sort: departmentSort, active: true,
+      };
+      await ShopDepartmentModel.create(row);
+      departments.push(row);
+      department = row;
+      created.departments += 1;
+    }
+
+    for (const shelf of starter.shelves) {
+      const existing =
+        shelves.find(row => row._id === shelf.slug) ??
+        shelves.find(row => row.department === department!._id && sameName(row.name, shelf.name));
+      if (!existing) {
+        shelfSort += 1;
+        const row = {
+          _id: shelf.slug, name: shelf.name, description: '', icon: shelf.icon, sort: shelfSort, active: true,
+          department: department._id, imageUrl: null,
+          subcategories: shelf.subcategories.map((name, index) => ({ name, sort: index + 1, active: true })),
+        };
+        await ShopCategoryModel.create(row);
+        shelves.push(row);
+        created.shelves += 1;
+        created.subcategories += shelf.subcategories.length;
+        continue;
+      }
+      const missing = shelf.subcategories.filter(name => !existing.subcategories.some(sub => sameName(sub.name, name)));
+      if (missing.length > 0) {
+        const top = existing.subcategories.reduce((max, sub) => Math.max(max, sub.sort), 0);
+        await ShopCategoryModel.updateOne(
+          { _id: existing._id },
+          { $push: { subcategories: { $each: missing.map((name, index) => ({ name, sort: top + index + 1, active: true })) } } },
+        );
+        created.subcategories += missing.length;
+      }
+    }
+  }
+
+  await AuditLogModel.create({
+    actorType: 'admin', actorId: actor, action: 'shop.starter_tree_applied', subjectType: 'shop_department', subjectId: 'starter',
+    before: null, after: { ...created, note: body.note ?? null },
+  });
+  return { created, ...(await listCategories()) };
+}
+
+// ─── The places an item is listed (D-127) ──────────────────────────────────
+
+/** One extra place for an item, as the form and the API send it. */
+export const placementBody = z
+  .object({
+    category: z.string().trim().min(1).max(40),
+    subcategory: z.string().trim().max(60).nullable().optional(),
+  })
+  .strict();
+export type PlacementBody = z.infer<typeof placementBody>;
+
+/**
+ * The extra places an item is listed, checked and tidied: every shelf has
+ * to exist and every name has to be one it lists (spelt the way it lists
+ * it, so a later rename finds it), the item's own place is not repeated,
+ * and no place appears twice.
+ */
+export async function checkPlacements(
+  primary: { category: string; subcategory?: string | null },
+  places: readonly PlacementBody[],
+): Promise<{ category: string; subcategory: string | null }[]> {
+  const shelves = await ensureShelves();
+  const out: { category: string; subcategory: string | null }[] = [];
+  for (const place of places) {
+    await assertShelf(place.category, place.subcategory ?? null);
+    const shelf = shelves.find(row => row._id === place.category)!;
+    const listed = place.subcategory ? shelf.subcategories.find(sub => sameName(sub.name, place.subcategory!)) : undefined;
+    const tidy = { category: place.category, subcategory: listed?.name ?? null };
+    const own = tidy.category === primary.category && (tidy.subcategory ?? null) === (primary.subcategory ?? null);
+    if (own || out.some(seen => seen.category === tidy.category && seen.subcategory === tidy.subcategory)) continue;
+    out.push(tidy);
+  }
+  return out;
+}
+
+/**
+ * A place as a person writes it in a spreadsheet: `Men > Clothing >
+ * T-shirts`, `Sports › Running`, `men-clothing / T-shirts` or a bare shelf
+ * slug. `›`, `>` and `/` all separate. With a department first, the shelf
+ * is looked for by name inside it — which is what makes "Clothing" mean
+ * Men's in one row and Women's in the next; without one, by slug, or by a
+ * name only one shelf has.
+ */
+export async function placementFromPath(path: string): Promise<{ category: string; subcategory: string | null }> {
+  const [shelves, departments] = await Promise.all([ensureShelves(), listDepartmentRows()]);
+  const parts = path
+    .split(/\s*[>›/]\s*/)
+    .map(part => part.trim())
+    .filter(Boolean);
+  if (parts.length === 0) throw Errors.validation({ alsoIn: 'An empty place.' });
+
+  const department = parts.length > 1 ? departments.find(row => row._id === parts[0] || sameName(row.name, parts[0])) : undefined;
+  const rest = department ? parts.slice(1) : parts;
+  const shelfName = rest[0];
+  const candidates = shelves.filter(
+    row => (!department || row.department === department._id) && (row._id === shelfName || sameName(row.name, shelfName)),
+  );
+  if (candidates.length === 0) {
+    throw Errors.validation({
+      alsoIn: department
+        ? `${department.name} has no “${shelfName}” shelf — it has ${
+            shelves.filter(row => row.department === department._id).map(row => row.name).join(', ') || 'none yet'
+          }.`
+        : `There is no “${shelfName}” shelf. Start with the department — “Men > Clothing > T-shirts” — or use the shelf's slug.`,
+    });
+  }
+  if (candidates.length > 1) {
+    throw Errors.validation({
+      alsoIn: `“${shelfName}” is the name of ${candidates.length} shelves — say which department: ${candidates
+        .map(row => `${departments.find(entry => entry._id === row.department)?.name ?? 'More'} > ${row.name}`)
+        .join(', ')}.`,
+    });
+  }
+  const subcategory = rest.slice(1).join(' / ') || null;
+  await assertShelf(candidates[0]._id, subcategory);
+  return { category: candidates[0]._id, subcategory };
 }

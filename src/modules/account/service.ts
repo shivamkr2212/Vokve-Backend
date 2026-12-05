@@ -42,7 +42,7 @@ import {
   StepSnapshotModel,
   StepUploadModel,
 } from '../activity/models.js';
-import { AddressModel, OrderModel } from '../commerce/models.js';
+import { AddressModel, OrderModel, ReviewModel, ShopItemViewModel, ShopQuestionModel } from '../commerce/models.js';
 import { CoinBalanceModel } from '../economy/models.js';
 import { AppReleaseModel, DeviceModel } from '../devices/models.js';
 import { listDevices, stopCounting } from '../devices/service.js';
@@ -354,9 +354,9 @@ function toBuffer(value: unknown): Buffer {
   return Buffer.alloc(0);
 }
 
-export async function getMedia(id: string): Promise<{ data: Buffer; contentType: string } | null> {
+export async function getMedia(id: string, kind?: 'avatar' | 'review'): Promise<{ data: Buffer; contentType: string } | null> {
   const row = await MediaModel.findById(id).lean();
-  if (!row) return null;
+  if (!row || (kind && row.kind !== kind)) return null;
   return { data: toBuffer(row.data), contentType: row.contentType };
 }
 
@@ -677,6 +677,8 @@ export async function purgeAccount(userId: string): Promise<void> {
     SupportTicketModel.deleteMany({ userId }),
     AccountPrivacyModel.deleteOne({ _id: userId }),
     MediaModel.deleteMany({ userId }),
+    // Their review photos went with the media above (D-130); the reviews stop naming them.
+    ReviewModel.updateMany({ userId }, { $set: { photos: [] } }),
     UserSettingsModel.deleteOne({ _id: userId }),
     NotificationPreferencesModel.deleteOne({ _id: userId }),
     RefreshTokenModel.updateMany({ userId, revokedAt: null }, { $set: { revokedAt: new Date() } }),
@@ -684,6 +686,11 @@ export async function purgeAccount(userId: string): Promise<void> {
     // Orders still on their way are stopped; the ledger keeps what was spent.
     OrderModel.updateMany({ userId, status: { $in: ['pending_payment', 'placed', 'confirmed'] } }, { $set: { status: 'cancelled' } }),
     ReferralModel.updateMany({ inviterId: userId, status: 'pending' }, { $set: { status: 'void' } }),
+    // What they opened in the shop goes; a question nobody answered goes;
+    // an answered one stays for the next shopper, no longer theirs (D-128).
+    ShopItemViewModel.deleteMany({ userId }),
+    ShopQuestionModel.deleteMany({ userId, status: { $ne: 'answered' } }),
+    ShopQuestionModel.updateMany({ userId, status: 'answered' }, { $set: { userId: null, authorName: 'A VOKVE member' } }),
   ]);
 
   await AuditLogModel.create({ actorType: 'system', actorId: 'scheduler', action: 'user.purged', subjectType: 'user', subjectId: userId });

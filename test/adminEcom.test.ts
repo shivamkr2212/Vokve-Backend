@@ -258,13 +258,15 @@ describe('admin: the shelf by category', () => {
     const page = await request(app).get('/v1/admin/shop/categories').set(ADMIN);
     expect(page.status).toBe(200);
     // Rows now, not an enum — each one carrying what the app draws it with.
-    expect(page.body.data.map((row: { category: string }) => row.category)).toEqual([
+    // The four the shop opened with lead, under Sports; the standard tree's
+    // shelves the seed lists its items on follow (D-127).
+    expect(page.body.data.map((row: { category: string }) => row.category).slice(0, 4)).toEqual([
       'clothing',
       'gym',
       'sports',
       'accessories',
     ]);
-    expect(page.body.data[0]).toMatchObject({ category: 'clothing', name: 'Clothes', icon: 'shirt' });
+    expect(page.body.data[0]).toMatchObject({ category: 'clothing', name: 'Sportswear', icon: 'shirt', department: 'sports' });
 
     const clothing = page.body.data.find((row: { category: string }) => row.category === 'clothing');
     expect(clothing.items).toBeGreaterThan(0);

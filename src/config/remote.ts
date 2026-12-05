@@ -1,5 +1,5 @@
 import { offeredMethods, PAYMENT_METHODS } from '../lib/payments.js';
-import { supportCategorySchema, supportIconSchema, supportTintSchema, supportTopicKindSchema } from '../contracts/index.js';
+import { APP_HOME_SECTION_IDS, PRODUCT_PAGE_SECTION_IDS, supportCategorySchema, supportIconSchema, supportTintSchema, supportTopicKindSchema } from '../contracts/index.js';
 import { COIN_SOURCES } from '../modules/economy/models.js';
 import { appIconKeys } from '../modules/devices/appIcons.js';
 import { AppConfigModel } from '../modules/platform/models.js';
@@ -348,7 +348,136 @@ function validate(config: AppConfig): void {
   if (trackingUrlTemplate !== null && !trackingUrlTemplate.includes('{ref}')) {
     throw new Error("commerce.trackingUrlTemplate: must hold '{ref}', the order's tracking reference");
   }
+  validateDeliveryZones(config.commerce);
   validateAppIcon(config.app.icon);
+  validateHome(config.home);
+  validateProductPage(config.productPage);
+  validateShopAds(config.shopAds);
+}
+
+/**
+ * Delivery by PIN code (D-130). A zone has to say something a member can
+ * be promised: a window that runs forwards, and prefixes that are digits.
+ * The shop-wide window is checked with them, since it is the fallback.
+ */
+function validateDeliveryZones(commerce: AppConfig['commerce']): void {
+  const days = (key: string, min: unknown, max: unknown) => {
+    if (!(Number.isInteger(min) && Number.isInteger(max) && (min as number) >= 0 && (min as number) <= (max as number) && (max as number) <= 60)) {
+      throw new Error(`${key}: ${String(min)}–${String(max)} days must be whole numbers from 0 to 60, the first not above the second`);
+    }
+  };
+  days('commerce.deliveryDaysMin–deliveryDaysMax', commerce.deliveryDaysMin, commerce.deliveryDaysMax);
+  if (!Array.isArray(commerce.deliveryZones)) throw new Error('commerce.deliveryZones must be a list');
+  for (const [index, zone] of commerce.deliveryZones.entries()) {
+    const at = `commerce.deliveryZones[${index}]`;
+    if (typeof zone?.name !== 'string' || zone.name.trim().length === 0 || zone.name.length > 60) {
+      throw new Error(`${at}.name must be a name of 1–60 characters`);
+    }
+    if (!Array.isArray(zone.pinPrefixes) || zone.pinPrefixes.length === 0 || zone.pinPrefixes.some(prefix => !/^\d{1,6}$/.test(String(prefix)))) {
+      throw new Error(`${at}.pinPrefixes must list the starts of PIN codes — 1 to 6 digits each, at least one`);
+    }
+    days(at, zone.daysMin, zone.daysMax);
+  }
+  // The seller and the two lines under the delivery card: words or nothing.
+  const words = (key: string, value: unknown, max: number) => {
+    if (value !== null && (typeof value !== 'string' || value.length > max)) {
+      throw new Error(`commerce.${key} must be words of at most ${max} characters, or empty`);
+    }
+  };
+  words('sellerName', commerce.sellerName, 80);
+  words('sellerNote', commerce.sellerNote, 120);
+  words('noReturnNote', commerce.noReturnNote, 160);
+}
+
+/** The sponsored products' few figures (D-130). */
+function validateShopAds(ads: AppConfig['shopAds']): void {
+  if (typeof ads.label !== 'string' || ads.label.trim().length === 0 || ads.label.length > 20) {
+    throw new Error('shopAds.label must be 1–20 characters — the tag on every ad');
+  }
+  if (!(Number.isInteger(ads.gridEvery) && ads.gridEvery >= 2 && ads.gridEvery <= 40 && ads.gridEvery % 2 === 0)) {
+    throw new Error('shopAds.gridEvery must be an even whole number from 2 to 40, so an ad never splits a row of two');
+  }
+  if (!(Number.isInteger(ads.perList) && ads.perList >= 1 && ads.perList <= 10)) {
+    throw new Error('shopAds.perList must be a whole number from 1 to 10');
+  }
+  if (!(Number.isInteger(ads.seconds) && ads.seconds >= 0 && ads.seconds <= 30)) {
+    throw new Error('shopAds.seconds must be a whole number from 0 to 30');
+  }
+}
+
+/** The longest heading a Home block may carry: one line on a small phone. */
+export const HOME_TITLE_MAX = 40;
+
+/**
+ * Home's layout (RULES P23). A block no build can draw would be a gap the
+ * operator cannot see from the panel, and the same block twice would draw
+ * it twice — both refused. A block left out of the list is not an error: it
+ * is a list saved before that block existed, and `homeLayoutOf` places it.
+ *
+ * Retiring a block means keeping its id in `APP_HOME_SECTION_IDS` (drawn by
+ * nothing) until every stored list is rewritten, or this check fails every
+ * read for the config that still names it.
+ */
+function validateHome(home: AppConfig['home']): void {
+  validateSections('home.sections', 'a Home block', home.sections, APP_HOME_SECTION_IDS);
+}
+
+/** The product page's parts (RULES R21), checked as Home's blocks are, and its few figures. */
+function validateProductPage(page: AppConfig['productPage']): void {
+  validateSections('productPage.sections', 'a product page part', page.sections, PRODUCT_PAGE_SECTION_IDS);
+  const whole = (key: keyof AppConfig['productPage'], min: number, max: number) => {
+    const value = page[key];
+    if (typeof value !== 'number' || !Number.isInteger(value) || value < min || value > max) {
+      throw new Error(`productPage.${key} must be a whole number from ${min} to ${max}`);
+    }
+  };
+  whole('shelfLimit', 1, 20);
+  whole('bannerSeconds', 0, 30);
+  whole('questionsShown', 0, 10);
+  whole('reviewsShown', 0, 10);
+  whole('recentlyViewedDays', 1, 365);
+  whole('reviewPhotosMax', 0, 10);
+  whole('reviewPhotoMaxKb', 100, 5120);
+  if (typeof page.reviewPhotosNeedApproval !== 'boolean') {
+    throw new Error('productPage.reviewPhotosNeedApproval must be true or false');
+  }
+}
+
+/** An ordered list of `{ id, enabled, title }` naming parts a build can draw, each once. */
+function validateSections(
+  key: string,
+  what: string,
+  sections: readonly { id: string; enabled: boolean; title: string | null }[],
+  ids: readonly string[],
+): void {
+  if (!Array.isArray(sections)) {
+    throw new Error(`${key} must be a list`);
+  }
+  const seen = new Set<string>();
+  for (const [index, row] of sections.entries()) {
+    const where = `${key}[${index + 1}]`;
+    if (row === null || typeof row !== 'object') {
+      throw new Error(`${where} must be { id, enabled, title }`);
+    }
+    if (!ids.includes(row.id)) {
+      throw new Error(`${where}.id: '${String(row.id)}' is not ${what}. One of ${ids.join(', ')}.`);
+    }
+    if (seen.has(row.id)) {
+      throw new Error(`${where}.id: '${row.id}' is in the list twice`);
+    }
+    seen.add(row.id);
+    if (typeof row.enabled !== 'boolean') {
+      throw new Error(`${where}.enabled (${row.id}) must be true or false`);
+    }
+    if (row.title !== null && row.title !== undefined) {
+      if (typeof row.title !== 'string') {
+        throw new Error(`${where}.title (${row.id}) must be words or null`);
+      }
+      if (row.title.trim().length > HOME_TITLE_MAX) {
+        throw new Error(`${where}.title (${row.id}) is longer than ${HOME_TITLE_MAX} characters — one line on a small phone`);
+      }
+    }
+  }
 }
 
 /**

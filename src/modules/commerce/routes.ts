@@ -7,13 +7,16 @@ import { idempotent } from '../../middleware/idempotency.js';
 import { rateLimit } from '../../middleware/rateLimit.js';
 import { validate } from '../../middleware/validate.js';
 import { suggestShopItems } from './recommend.service.js';
+import { askQuestion, deleteOwnQuestion, listQuestions, questionBody } from './questions.service.js';
+import { relatedFor, tapBanner } from './related.service.js';
 import { requireVerifiedContacts } from '../../middleware/verified.js';
 import {
   addToWishlist, addressBody, cancelOrder, checkout, clearCart, countOrders, createAddress, deleteAddress, deleteReview, getCart, getItem, getOrder,
-  applyCoupon, deliveryPreferencesBody, getDeliveryPreferences, listAddresses, listCategories, listItems, listOrders, listReviews, listWishlist, payOrder, quote, removeCartLine, removeCoupon,
+  applyCoupon, deliveryPreferencesBody, getDeliveryPreferences, listAddresses, listItems, shopTree, listOrders, listReviews, listWishlist, payOrder, quote, removeCartLine, removeCoupon,
   removeFromWishlist, reorder, reviewBody, setCartLine, setDefaultAddress, setDeliveryPreferences, shopConfig, updateAddress, upsertReview, wishlistIds,
-  changeOrderAddress,
+  changeOrderAddress, productDelivery, reviewPhotoBody, uploadReviewPhoto,
 } from './service.js';
+import { adsFor } from './ads.service.js';
 
 export const commerceRouter = Router();
 commerceRouter.use(['/shop', '/cart', '/wishlist', '/checkout', '/orders', '/me/addresses', '/me/delivery-preferences'], requireAuth, requireDevice);
@@ -22,6 +25,8 @@ commerceRouter.use(['/shop', '/cart', '/wishlist', '/checkout', '/orders', '/me/
 
 const flag = z.enum(['true', 'false']).optional();
 const itemsQuery = z.object({
+  /** Everything listed under one department — Men, Women, Kids, Sports (D-127). */
+  department: z.string().trim().min(1).max(40).optional(),
   category: shopCategorySchema.optional(),
   subcategory: z.string().trim().max(40).optional(),
   deals: flag,
@@ -47,7 +52,7 @@ const itemsQuery = z.object({
 commerceRouter.get('/shop/items', validate('query', itemsQuery), async (req, res) => {
   const q = req.query as unknown as z.infer<typeof itemsQuery>;
   res.json(await listItems({
-    category: q.category, subcategory: q.subcategory, deals: q.deals === 'true', featured: q.featured === 'true',
+    department: q.department, category: q.category, subcategory: q.subcategory, deals: q.deals === 'true', featured: q.featured === 'true',
     inStock: q.inStock === 'true', q: q.q, sort: q.sort, minPrice: q.minPrice, maxPrice: q.maxPrice, minRating: q.minRating,
     cursor: q.cursor, limit: q.limit,
   }));
@@ -66,8 +71,15 @@ commerceRouter.get('/shop/suggestions', async (req, res) => {
   res.json(await suggestShopItems(req.ctx.userId!));
 });
 
+/**
+ * The shelves, and beside them the departments they hang under (D-127):
+ * the whole tree in one read. `departments` is a sibling of `data` rather
+ * than a new route so that a build from before departments — which reads
+ * `data` alone — is answered exactly as it was.
+ */
 commerceRouter.get('/shop/categories', async (_req, res) => {
-  res.json({ data: await listCategories(), nextCursor: null });
+  const tree = await shopTree();
+  res.json({ data: tree.categories, departments: tree.departments, nextCursor: null });
 });
 
 /** The till's rules (RULES R11–R13), so the app draws a price split the way the server will charge it. */
@@ -77,6 +89,76 @@ commerceRouter.get('/shop/config', async (_req, res) => {
 
 commerceRouter.get('/shop/items/:id', async (req, res) => {
   res.json(await getItem(req.params.id as string));
+});
+
+/**
+ * Everything a product page draws under the item (RULES R21): the layout,
+ * the banners for this product, and the similar / bought-with / picked /
+ * recently-viewed shelves. Reading it is also the member opening the page,
+ * which is what "Recently viewed" and the panel's view counts are made of.
+ */
+commerceRouter.get('/shop/items/:id/related', async (req, res) => {
+  res.json(await relatedFor(req.params.id as string, req.ctx.userId!));
+});
+
+/**
+ * A product page's "Delivery details" (D-130): where it would go, when it
+ * would arrive, who sells it, returns and warranty. `addressId` asks about
+ * one of the member's addresses; without it, their default.
+ */
+const deliveryQuery = z.object({ addressId: z.string().trim().min(1).max(64).optional() });
+commerceRouter.get('/shop/items/:id/delivery', validate('query', deliveryQuery), async (req, res) => {
+  const q = req.query as unknown as z.infer<typeof deliveryQuery>;
+  res.json(await productDelivery(req.ctx.userId!, req.params.id as string, q.addressId));
+});
+
+/**
+ * The sponsored products for one place in the shop (D-130): its front, a
+ * list (narrowed like the list is), or a search. A product page's come
+ * with the rest of the page, from `/related`.
+ */
+const adsQuery = z.object({
+  placement: z.enum(['shop', 'browse', 'search']),
+  department: z.string().trim().min(1).max(40).optional(),
+  category: shopCategorySchema.optional(),
+  q: z.string().trim().max(60).optional(),
+});
+commerceRouter.get('/shop/ads', validate('query', adsQuery), async (req, res) => {
+  const q = req.query as unknown as z.infer<typeof adsQuery>;
+  res.json(await adsFor(q.placement, { department: q.department, category: q.category, q: q.q }));
+});
+
+/** A banner on a product page was tapped — or a sponsored product anywhere (D-130). */
+commerceRouter.post('/shop/banners/:id/tap', rateLimit({ name: 'banner-tap-user', max: 120, windowSeconds: 3600, by: 'user' }), async (req, res) => {
+  await tapBanner(req.params.id as string);
+  res.json({ ok: true });
+});
+
+// ─── Questions (RULES R22) ─────────────────────────────────────────────────
+
+const questionsQuery = z.object({
+  cursor: z.string().max(64).optional(),
+  limit: z.coerce.number().int().min(1).max(50).default(10),
+});
+
+commerceRouter.get('/shop/items/:id/questions', validate('query', questionsQuery), async (req, res) => {
+  const q = req.query as unknown as z.infer<typeof questionsQuery>;
+  res.json(await listQuestions(req.params.id as string, req.ctx.userId!, q.cursor, q.limit));
+});
+
+/** Rate-limited per member: a question is a question, not a chat. */
+commerceRouter.post(
+  '/shop/items/:id/questions',
+  rateLimit({ name: 'question-ask-user', max: 10, windowSeconds: 3600, by: 'user' }),
+  validate('body', questionBody),
+  async (req, res) => {
+    res.status(201).json(await askQuestion(req.ctx.userId!, req.params.id as string, req.body));
+  },
+);
+
+commerceRouter.delete('/shop/items/:id/questions/:questionId', async (req, res) => {
+  await deleteOwnQuestion(req.ctx.userId!, req.params.id as string, req.params.questionId as string);
+  res.json({ ok: true });
 });
 
 // ─── Reviews ───────────────────────────────────────────────────────────────
@@ -91,6 +173,20 @@ commerceRouter.get('/shop/items/:id/reviews', validate('query', reviewsQuery), a
   const q = req.query as unknown as z.infer<typeof reviewsQuery>;
   res.json(await listReviews(req.params.id as string, req.ctx.userId!, q.sort, q.cursor, q.limit));
 });
+
+/**
+ * One photo for the reader's review (D-130), before the review is saved
+ * with it. Base64 in JSON, like an avatar (RULES P10). Rate-limited per
+ * member: a review is a few photos, not an album.
+ */
+commerceRouter.post(
+  '/shop/items/:id/reviews/photos',
+  rateLimit({ name: 'review-photo-user', max: 30, windowSeconds: 3600, by: 'user' }),
+  validate('body', reviewPhotoBody),
+  async (req, res) => {
+    res.status(201).json(await uploadReviewPhoto(req.ctx.userId!, req.params.id as string, req.body));
+  },
+);
 
 /** Create or replace the reader's own review — one per item (RULES R15). Rate-limited: a review is not a chat. */
 commerceRouter.put('/shop/items/:id/reviews/me', rateLimit({ name: 'review-write-user', max: 10, windowSeconds: 3600, by: 'user' }), validate('body', reviewBody), async (req, res) => {

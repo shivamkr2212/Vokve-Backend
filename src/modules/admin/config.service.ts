@@ -498,6 +498,8 @@ const NULLABLE = [
   'commerce.deliveryNotice',
   'commerce.returnsNote',
   'commerce.trackingUrlTemplate',
+  'commerce.sellerNote',
+  'commerce.noReturnNote',
   'support.phone',
   'support.hours',
   /** Empty: iPhones' keys are kept unattested rather than checked against no team. */

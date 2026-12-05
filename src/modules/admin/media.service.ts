@@ -17,7 +17,7 @@ import {
   type ImageType,
 } from '../../lib/storage.js';
 import { AuditLogModel, MediaAssetModel, MediaFolderModel } from '../platform/models.js';
-import { OrderModel, ShopItemModel } from '../commerce/models.js';
+import { OrderModel, ShopBannerModel, ShopCategoryModel, ShopDepartmentModel, ShopItemModel } from '../commerce/models.js';
 import { PopupModel } from '../content/popups.models.js';
 import { DietPlanModel, FoodItemModel } from '../nutrition/models.js';
 
@@ -477,6 +477,11 @@ async function repoint(from: string, to: string): Promise<Repointed> {
     FoodItemModel.updateMany({ imageUrl: from }, { $set: { imageUrl: to } }),
     DietPlanModel.updateMany({ imageUrl: from }, { $set: { imageUrl: to } }),
     PopupModel.updateMany({ imageUrl: from }, { $set: { imageUrl: to } }),
+    // A shelf's or a department's tile (D-127).
+    ShopCategoryModel.updateMany({ imageUrl: from }, { $set: { imageUrl: to } }),
+    ShopDepartmentModel.updateMany({ imageUrl: from }, { $set: { imageUrl: to } }),
+    // A product page banner (D-128).
+    ShopBannerModel.updateMany({ imageUrl: from }, { $set: { imageUrl: to } }),
   ]);
   return { products, foods: foods.modifiedCount, dietPlans: dietPlans.modifiedCount, popups: popups.modifiedCount };
 }
@@ -800,6 +805,23 @@ export async function deleteMedia(actor: string, id: string): Promise<{ deleted:
     throw Errors.conflict(
       'MEDIA_IN_USE',
       `${used} product${used === 1 ? ' still shows' : 's still show'} ${asset.filename}. Take it off ${used === 1 ? 'it' : 'them'} first.`,
+    );
+  }
+  const [shelfTiles, departmentTiles] = await Promise.all([
+    ShopCategoryModel.countDocuments({ imageUrl: asset.url }),
+    ShopDepartmentModel.countDocuments({ imageUrl: asset.url }),
+  ]);
+  if (shelfTiles + departmentTiles > 0) {
+    throw Errors.conflict(
+      'MEDIA_IN_USE',
+      `${shelfTiles + departmentTiles} shop categor${shelfTiles + departmentTiles === 1 ? 'y still shows' : 'ies still show'} ${asset.filename} on its tile. Change ${shelfTiles + departmentTiles === 1 ? 'it' : 'them'} on Categories first.`,
+    );
+  }
+  const banners = await ShopBannerModel.countDocuments({ imageUrl: asset.url });
+  if (banners > 0) {
+    throw Errors.conflict(
+      'MEDIA_IN_USE',
+      `${banners} product page banner${banners === 1 ? ' still shows' : 's still show'} ${asset.filename}. Change or delete ${banners === 1 ? 'it' : 'them'} on Product page first.`,
     );
   }
   const popups = await PopupModel.countDocuments({ imageUrl: asset.url });

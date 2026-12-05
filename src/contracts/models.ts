@@ -559,6 +559,18 @@ export const shopCategoryIconSchema = z
     'heart',
     'gift',
     'tag',
+    // The departments and the sports under them (D-127). A build older
+    // than these draws the plain tile, which is what `.catch` is for.
+    'man',
+    'woman',
+    'kid',
+    'bike',
+    'swim',
+    'yoga',
+    'ball',
+    'mountain',
+    'backpack',
+    'medal',
     'category',
   ])
   .catch('category');
@@ -687,6 +699,27 @@ export const paymentMethodSchema = z.enum([
 ]);
 export type PaymentMethod = z.infer<typeof paymentMethodSchema>;
 
+/** A product's warranty (D-130): "1 year manufacturer warranty", and what it covers. */
+export const shopWarrantySchema = z.object({
+  summary: z.string().min(1).max(80),
+  details: z.string().max(1000).nullable().default(null),
+});
+export type ShopWarranty = z.infer<typeof shopWarrantySchema>;
+
+/** The maker's side of a product page's "All details" (D-130). Every field may be null. */
+export const shopManufacturerInfoSchema = z.object({
+  /** Name and address of whoever made it. */
+  manufacturer: z.string().max(300).nullable().default(null),
+  packer: z.string().max(300).nullable().default(null),
+  importer: z.string().max(300).nullable().default(null),
+  countryOfOrigin: z.string().max(60).nullable().default(null),
+  /** What it is, generically — "Running shoes", "Whey protein". */
+  genericName: z.string().max(80).nullable().default(null),
+  /** "1 pair", "1 kg", "500 ml". */
+  netQuantity: z.string().max(60).nullable().default(null),
+});
+export type ShopManufacturerInfo = z.infer<typeof shopManufacturerInfoSchema>;
+
 export const shopItemSchema = z.object({
   id: z.string(),
   title: z.string(),
@@ -747,6 +780,13 @@ export const shopItemSchema = z.object({
    * chips on a category page. Null where the category is grouping enough.
    */
   subcategory: z.string().nullable().default(null),
+  /**
+   * The departments it is listed in — its own shelf's, then those of the
+   * other places it is listed (D-127) — so a shelf the app already holds
+   * can be narrowed to "Men" without asking again. Empty where its shelves
+   * hang under no department.
+   */
+  departments: z.array(z.string()).default([]),
   /** Search words the title does not carry: "tee", "vest", "rope". */
   tags: z.array(z.string()).default([]),
   /** The sizes it comes in — clothes, mostly. Empty when it comes in one. */
@@ -770,6 +810,28 @@ export const shopItemSchema = z.object({
   features: z.array(shopFeatureSchema).default([]),
   /** "Product Information": the remaining facts, in the catalogue's order. */
   specs: z.array(shopSpecSchema).default([]),
+  /**
+   * The list price in coins, at the rate the coin price was worked out at
+   * (D-130) — what a coins shop strikes through beside the price. Null
+   * with no discount.
+   */
+  mrpCoins: z.number().int().positive().nullable().default(null),
+  /**
+   * Days after delivery it may be sent back (D-130): the product's own
+   * figure or the shop's (⚙ `commerce.returnWindowDays`). 0 is "No
+   * return"; null is a server that does not say, and draws nothing.
+   */
+  returnDays: z.number().int().nonnegative().nullable().default(null),
+  /** Who sells it: the product's own seller, or the shop's. Null draws no seller row. */
+  seller: z.string().nullable().default(null),
+  /** The warranty in a line, and the terms under it; null for a product with none. */
+  warranty: shopWarrantySchema.nullable().default(null),
+  /**
+   * Who made it, packed it and brought it in, where it comes from — the
+   * facts Indian packaging law asks a seller to show (D-130). Null where
+   * none is filled in; any one of them may be null on its own.
+   */
+  manufacturerInfo: shopManufacturerInfoSchema.nullable().default(null),
 });
 export type ShopItem = z.infer<typeof shopItemSchema>;
 
@@ -786,7 +848,15 @@ export const shopCategorySummarySchema = z.object({
   icon: shopCategoryIconSchema.default('category'),
   /** Where it sits in the row and the grid, smallest first. */
   sort: z.number().int().default(0),
-  /** Every active item on the shelf. */
+  /**
+   * The department it hangs under (D-127) — a `department` of the list
+   * beside this one — or null for a shelf nobody has placed yet, which the
+   * app shows under "More" rather than hiding.
+   */
+  department: z.string().nullable().default(null),
+  /** A square photo for its tile; null draws the icon. */
+  imageUrl: z.string().nullable().default(null),
+  /** Every active item on the shelf, counting the ones listed here from another. */
   count: z.number().int().nonnegative(),
   /** Of those, the ones that can be redeemed right now. */
   inStock: z.number().int().nonnegative(),
@@ -796,6 +866,25 @@ export const shopCategorySummarySchema = z.object({
   ),
 });
 export type ShopCategorySummary = z.infer<typeof shopCategorySummarySchema>;
+
+/**
+ * The top of the shop's tree (D-127): Men, Women, Kids, Sports. Sent beside
+ * the shelves by `GET /shop/categories` (`departments`), so one read draws
+ * the whole tree and a build that predates departments simply ignores them.
+ * A department with nothing listed under it is left out.
+ */
+export const shopDepartmentSummarySchema = z.object({
+  department: z.string().min(1).max(40),
+  label: z.string().min(1).max(40),
+  icon: shopCategoryIconSchema.default('category'),
+  imageUrl: z.string().nullable().default(null),
+  sort: z.number().int().default(0),
+  /** Distinct active items listed anywhere under it. */
+  count: z.number().int().nonnegative(),
+  /** Its shelves' slugs, in the order they are drawn — only those with something on them. */
+  categories: z.array(shopCategorySchema).default([]),
+});
+export type ShopDepartmentSummary = z.infer<typeof shopDepartmentSummarySchema>;
 
 /**
  * `GET /shop/config`: the till's rules, so the app can draw a price split
@@ -875,6 +964,11 @@ export type AppliedCoupon = z.infer<typeof appliedCouponSchema>;
 
 /** An order in coins alone, row by row — what a coins-only shop draws. */
 export const coinTotalsSchema = z.object({
+  /**
+   * The goods at their list prices in coins (D-130) — the same as `goods`
+   * where nothing is discounted; the price breakdown's "MRP" row.
+   */
+  mrp: z.number().int().nonnegative().default(0),
   /** The goods at their coin prices. */
   goods: z.number().int().nonnegative(),
   /** The coupon, in coins. */
@@ -994,6 +1088,18 @@ export const cartSchema = z.object({
 });
 export type Cart = z.infer<typeof cartSchema>;
 
+/**
+ * A photo with a review (D-130). Everybody sees the approved ones; the
+ * writer also sees their own while it waits (`pending`) or after it was
+ * not published (`rejected`).
+ */
+export const reviewPhotoSchema = z.object({
+  id: z.string(),
+  url: z.string(),
+  status: z.enum(['approved', 'pending', 'rejected']).catch('approved'),
+});
+export type ReviewPhoto = z.infer<typeof reviewPhotoSchema>;
+
 /** A review as the product page shows it (RULES R15). */
 export const reviewSchema = z.object({
   id: z.string(),
@@ -1008,6 +1114,8 @@ export const reviewSchema = z.object({
   verified: z.boolean(),
   /** The reader wrote this one — it gets an Edit rather than a byline. */
   mine: z.boolean(),
+  /** Photos with it, in the order they were added (D-130). */
+  photos: z.array(reviewPhotoSchema).default([]),
   /** ISO-8601. */
   createdAt: z.string(),
   updatedAt: z.string(),
@@ -1026,8 +1134,188 @@ export const reviewPageSchema = z.object({
   nextCursor: z.string().nullable(),
   summary: reviewSummarySchema,
   mine: reviewSchema.nullable(),
+  /** The newest published photos across the item's reviews — the "Customer photos" strip (D-130). */
+  photos: z.array(z.object({ url: z.string(), reviewId: z.string() })).default([]),
+  /** Every published photo on the item. */
+  photoCount: z.number().int().nonnegative().default(0),
+  /** What the write page may attach (⚙ `productPage.reviewPhoto*`). */
+  photoRules: z
+    .object({
+      max: z.number().int().nonnegative(),
+      maxKb: z.number().int().positive(),
+      /** The team approves photos before anybody else sees them. */
+      needsApproval: z.boolean(),
+    })
+    .default({ max: 0, maxKb: 1024, needsApproval: true }),
 });
 export type ReviewPage = z.infer<typeof reviewPageSchema>;
+
+// ─── The product page (RULES R21, D-128) ───────────────────────────────────
+
+/**
+ * The parts of a product page under the photos, the price and the size
+ * picker, each one a thing the app knows how to draw. The order, the
+ * switches and the headings are ⚙ `productPage.sections`, set on the
+ * panel's Product page — no release moves a part.
+ */
+export const PRODUCT_PAGE_SECTION_IDS = [
+  'offers',
+  'delivery',
+  'details',
+  'priceDetails',
+  'similar',
+  'ads',
+  'reviews',
+  'questions',
+  'promotions',
+  'moreForYou',
+  'recommended',
+  'recentlyViewed',
+] as const;
+export const productPageSectionIdSchema = z.enum(PRODUCT_PAGE_SECTION_IDS);
+export type ProductPageSectionId = z.infer<typeof productPageSectionIdSchema>;
+
+/** The parts drawn under a heading the operator words; the banner rows carry none. */
+export const PRODUCT_PAGE_TITLED_SECTIONS: readonly ProductPageSectionId[] = [
+  'delivery',
+  'details',
+  'priceDetails',
+  'similar',
+  'reviews',
+  'questions',
+  'moreForYou',
+  'recommended',
+  'recentlyViewed',
+];
+
+/** One part of the page, in the order it is drawn. `id` is a plain string so a newer part is skipped, not fatal. */
+export const productPageSectionSchema = z.object({
+  id: z.string(),
+  title: z.string().nullable(),
+});
+export type ProductPageSection = z.infer<typeof productPageSectionSchema>;
+
+/**
+ * A banner on a product page: an offer (a deal, a coupon) or a promotion
+ * (a collection, a launch). A picture, or words on a coloured card when
+ * there is none. `link` is a tap link (RULES M10), `product:<id>`,
+ * `category:<slug>`, `department:<slug>` or an https address.
+ */
+export const shopBannerSchema = z.object({
+  id: z.string(),
+  kind: z.enum(['offer', 'promotion']),
+  imageUrl: z.string().nullable(),
+  title: z.string().nullable(),
+  subtitle: z.string().nullable(),
+  ctaLabel: z.string().nullable(),
+  /** Shown on an offer as "Use code …". */
+  couponCode: z.string().nullable(),
+  link: z.string().nullable(),
+  /** The card's colour when there is no picture. */
+  tone: z.enum(['brand', 'accent', 'success', 'dark']).default('brand'),
+});
+export type ShopBanner = z.infer<typeof shopBannerSchema>;
+
+/**
+ * A sponsored product (D-130): an ad between the shop's rows, every few
+ * products in a list, or on a product page. A picture where the panel gave
+ * one; otherwise the advertised product drawn as its own ad, from `item`
+ * as it is now; otherwise words on a coloured card. `link` is a tap link
+ * as a banner's is — an ad for a product opens that product.
+ */
+export const shopAdSchema = z.object({
+  id: z.string(),
+  imageUrl: z.string().nullable(),
+  title: z.string().nullable(),
+  subtitle: z.string().nullable(),
+  ctaLabel: z.string().nullable(),
+  link: z.string().nullable(),
+  tone: z.enum(['brand', 'accent', 'success', 'dark']).default('brand'),
+  /** The product it advertises, live — price, stock, photo. Null for an ad for no one product. */
+  item: shopItemSchema.nullable().default(null),
+});
+export type ShopAd = z.infer<typeof shopAdSchema>;
+
+/** Where an ad is shown: the shop's front, a list, a search, a product page. */
+export const SHOP_AD_PLACEMENTS = ['shop', 'browse', 'search', 'product'] as const;
+export const shopAdPlacementSchema = z.enum(SHOP_AD_PLACEMENTS);
+export type ShopAdPlacement = z.infer<typeof shopAdPlacementSchema>;
+
+/**
+ * `GET /shop/ads`: the ads for one place, in the order they go in, and how
+ * they go in (⚙ `shopAds`). Empty when ads are off or none is live.
+ */
+export const shopAdsSchema = z.object({
+  ads: z.array(shopAdSchema),
+  /** The tag on every ad — "Sponsored". */
+  label: z.string(),
+  /** A list shows this many products between two ads. */
+  every: z.number().int().positive(),
+  /** Seconds an ad stays before a row slides on; 0 leaves it to the thumb. */
+  seconds: z.number().int().nonnegative(),
+});
+export type ShopAds = z.infer<typeof shopAdsSchema>;
+
+/**
+ * `GET /shop/items/:id/related`: everything a product page draws below the
+ * item itself, in one answer — the layout, the two banner rows and the four
+ * shelves. A shelf with nothing on it comes back empty and is not drawn.
+ */
+export const productRelatedSchema = z.object({
+  sections: z.array(productPageSectionSchema),
+  /** Seconds a banner stays before the row moves on; 0 leaves it to the thumb. */
+  bannerSeconds: z.number().int().nonnegative(),
+  offers: z.array(shopBannerSchema),
+  promotions: z.array(shopBannerSchema),
+  /** Same subcategory, then shelf, then department; close in price. */
+  similar: z.array(shopItemSchema),
+  /** Bought in the same orders as this one, then the department's best sellers. */
+  moreForYou: z.array(shopItemSchema),
+  /** Picked for this member (RULES R19). */
+  recommended: z.array(shopItemSchema),
+  /** What this member opened lately, newest first, this item left out. */
+  recentlyViewed: z.array(shopItemSchema),
+  /** How many questions and reviews the page shows before "See all". */
+  questionsShown: z.number().int().nonnegative(),
+  reviewsShown: z.number().int().nonnegative(),
+  /** The sponsored products aimed at this one (D-130), for the page's ad part. */
+  ads: z.array(shopAdSchema).default([]),
+  /** The tag on them — "Sponsored". */
+  adLabel: z.string().default('Sponsored'),
+});
+export type ProductRelated = z.infer<typeof productRelatedSchema>;
+
+/**
+ * A question about a product and the shop's answer (RULES R22). Only
+ * answered ones are public; the asker also sees their own while it waits,
+ * or that it was not published.
+ */
+export const shopQuestionSchema = z.object({
+  id: z.string(),
+  itemId: z.string(),
+  question: z.string(),
+  /** The asker's first name, or "A VOKVE member". */
+  authorName: z.string(),
+  /** ISO-8601. */
+  askedAt: z.string(),
+  answer: z.string().nullable(),
+  /** Who answered — "VOKVE team" unless the panel says otherwise. */
+  answeredBy: z.string().nullable(),
+  answeredAt: z.string().nullable(),
+  status: z.enum(['pending', 'answered', 'rejected']),
+  /** The reader asked it. */
+  mine: z.boolean(),
+});
+export type ShopQuestion = z.infer<typeof shopQuestionSchema>;
+
+/** `GET /shop/items/:id/questions`: the reader's own first, then the answered ones. */
+export const shopQuestionPageSchema = z.object({
+  data: z.array(shopQuestionSchema),
+  nextCursor: z.string().nullable(),
+  /** Answered questions on the item. */
+  total: z.number().int().nonnegative(),
+});
+export type ShopQuestionPage = z.infer<typeof shopQuestionPageSchema>;
 
 /**
  * Where a reward is sent (RULES R4). Indian addressing — a state and a
@@ -1152,6 +1440,31 @@ export const deliveryWindowSchema = z.object({
   to: z.string(),
 });
 export type DeliveryWindow = z.infer<typeof deliveryWindowSchema>;
+
+/**
+ * `GET /shop/items/:id/delivery`: the product page's "Delivery details"
+ * (D-130) for one address — the one asked for, or the member's default.
+ * Every promise on it is the server's: the window is the one an order to
+ * that address would be placed with today.
+ */
+export const productDeliverySchema = z.object({
+  /** Where it would go; null for a member with no address yet. */
+  address: addressSchema.nullable(),
+  /** When it would arrive, both ends inclusive; null where the shop states no window. */
+  window: deliveryWindowSchema.nullable(),
+  /** The delivery zone that window comes from — "Metro cities"; null for the shop-wide one. */
+  zone: z.string().nullable().default(null),
+  seller: z
+    .object({ name: z.string(), note: z.string().nullable() })
+    .nullable(),
+  /**
+   * Whether it may be sent back: `days` after delivery, 0 for "No return",
+   * and the line that explains it.
+   */
+  returns: z.object({ days: z.number().int().nonnegative(), note: z.string().nullable() }),
+  warranty: shopWarrantySchema.nullable(),
+});
+export type ProductDelivery = z.infer<typeof productDeliverySchema>;
 
 /** Where an order's news is sent, as the server can actually send it. */
 export const trackingChannelSchema = z.enum(['email', 'sms', 'whatsapp']);
@@ -3550,6 +3863,56 @@ export const referralCardsSchema = z.object({
   cards: z.record(z.string(), referralCardSchema),
 });
 export type ReferralCards = z.infer<typeof referralCardsSchema>;
+
+// ─── Home (RULES P23) ──────────────────────────────────────────────────────
+
+/**
+ * The blocks Home is built from, each one a thing the app knows how to draw.
+ *
+ * The header, the step-counting prompt, the campaign banner and the invite
+ * cards are not among them: those are the server's own decisions about one
+ * member, made elsewhere, and a layout that could switch them off would be a
+ * second switch for the same thing.
+ */
+export const APP_HOME_SECTION_IDS = [
+  'stepGoal',
+  'activity',
+  'savingFor',
+  'weeklySteps',
+  'quickActions',
+  'challenges',
+  'foods',
+  'hydration',
+  'products',
+  'leaderboard',
+  'motivation',
+] as const;
+export const appHomeSectionIdSchema = z.enum(APP_HOME_SECTION_IDS);
+export type AppHomeSectionId = z.infer<typeof appHomeSectionIdSchema>;
+
+/** The blocks drawn under a heading the operator words; the rest carry their own. */
+export const APP_HOME_TITLED_SECTIONS: readonly AppHomeSectionId[] = ['challenges', 'foods', 'products', 'leaderboard'];
+
+/**
+ * One block of Home, in the order it is drawn. `title` is the heading over a
+ * block that has one (the recommendation shelves, the challenges, the
+ * leaderboard) and null over one that carries its own.
+ *
+ * `id` is a plain string on the wire, not the enum: a block a later server
+ * adds reaches builds that cannot draw it, and they skip it rather than
+ * failing the whole layout.
+ */
+export const appHomeSectionSchema = z.object({
+  id: z.string(),
+  title: z.string().nullable(),
+});
+export type AppHomeSection = z.infer<typeof appHomeSectionSchema>;
+
+/** `GET /content/home`: the blocks that are switched on, top to bottom. */
+export const appHomeLayoutSchema = z.object({
+  sections: z.array(appHomeSectionSchema),
+});
+export type AppHomeLayout = z.infer<typeof appHomeLayoutSchema>;
 
 // ─── Nutrition ─────────────────────────────────────────────────────────────
 

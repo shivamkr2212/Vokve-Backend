@@ -101,6 +101,15 @@ import {
   reorderBody,
   reorderCategory,
   reorderSubcategory,
+  applyStarterTree,
+  createDepartment,
+  deleteDepartment,
+  departmentBody,
+  departmentDeleteBody,
+  departmentPatch,
+  reorderDepartment,
+  starterBody,
+  updateDepartment,
 } from './categories.service.js';
 import {
   couponBody,
@@ -127,7 +136,19 @@ import {
   removeWishlistEntry,
 } from './baskets.service.js';
 import { addTester, getMaintenance, maintenanceBody, maintenanceFlag, removeTester, setMaintenance, testerBody } from './maintenance.service.js';
-import { deleteReview, deleteReviewBody, listReviews, reviewPatch, reviewQuery, updateReview } from './reviews.service.js';
+import { deleteReview, deleteReviewBody, judgeReviewPhoto, listReviews, reviewPatch, reviewPhotoVerdict, reviewQuery, updateReview } from './reviews.service.js';
+import { bannerBody, bannerDeleteBody, bannerPatch, createBanner, deleteBanner, listBanners, updateBanner } from './banners.service.js';
+import {
+  addFaq,
+  answerBody,
+  answerQuestion,
+  deleteQuestion,
+  faqBody as productFaqBody,
+  listQuestions as listProductQuestions,
+  questionQuery,
+  rejectBody,
+  rejectQuestion,
+} from './questions.service.js';
 import {
   adjustBody,
   adjustMemberCoins,
@@ -960,6 +981,34 @@ adminUsersRouter.delete(
   },
 );
 
+// ─── Departments: the top of the shop's tree (RULES R9, D-127) ─────────────
+
+/** Adds a department — Men, Women, Kids, Sports — that shelves hang under. */
+adminUsersRouter.post('/admin/shop/departments', validate('body', departmentBody), async (req, res) => {
+  res.status(201).json(await createDepartment(req.ctx.adminActor!, req.body));
+});
+
+/**
+ * Writes the standard Men / Women / Kids / Sports tree where it is missing.
+ * Declared before `/:slug` for the same reason as the shelves' bulk writes.
+ */
+adminUsersRouter.post('/admin/shop/departments/starter', validate('body', starterBody), async (req, res) => {
+  res.json(await applyStarterTree(req.ctx.adminActor!, req.body));
+});
+
+adminUsersRouter.put('/admin/shop/departments/:slug', validate('body', departmentPatch), async (req, res) => {
+  res.json(await updateDepartment(req.ctx.adminActor!, String(req.params.slug), req.body));
+});
+
+adminUsersRouter.post('/admin/shop/departments/:slug/reorder', validate('body', reorderBody), async (req, res) => {
+  res.json(await reorderDepartment(req.ctx.adminActor!, String(req.params.slug), req.body));
+});
+
+/** Deletes one; its shelves move under `moveTo` or are left unplaced ("More" in the app). */
+adminUsersRouter.delete('/admin/shop/departments/:slug', validate('body', departmentDeleteBody), async (req, res) => {
+  res.json(await deleteDepartment(req.ctx.adminActor!, String(req.params.slug), req.body));
+});
+
 // ─── Challenges and badges (RULES C1–C7) ───────────────────────────────────
 
 /**
@@ -1220,9 +1269,57 @@ adminUsersRouter.put('/admin/shop/reviews/:reviewId', validate('body', reviewPat
   res.json(await updateReview(req.ctx.adminActor!, String(req.params.reviewId), req.body));
 });
 
+/** Publishes a review photo, or rejects it and deletes it (D-130). */
+adminUsersRouter.post('/admin/shop/reviews/:reviewId/photos/:photoId', validate('body', reviewPhotoVerdict), async (req, res) => {
+  res.json(await judgeReviewPhoto(req.ctx.adminActor!, String(req.params.reviewId), String(req.params.photoId), req.body));
+});
+
 /** Takes one down and recounts the item's rating, which every list reads. */
 adminUsersRouter.delete('/admin/shop/reviews/:reviewId', validate('body', deleteReviewBody), async (req, res) => {
   res.json(await deleteReview(req.ctx.adminActor!, String(req.params.reviewId), req.body.reason));
+});
+
+// ─── Product questions (RULES R22) ─────────────────────────────────────────
+
+/** The queue: what members asked, oldest waiting first. */
+adminUsersRouter.get('/admin/shop/questions', validate('query', questionQuery), async (req, res) => {
+  res.json(await listProductQuestions(req.query as unknown as z.infer<typeof questionQuery>));
+});
+
+/** Answers one, which publishes it and tells the asker; or rewrites an answer. */
+adminUsersRouter.put('/admin/shop/questions/:questionId', validate('body', answerBody), async (req, res) => {
+  res.json(await answerQuestion(req.ctx.adminActor!, String(req.params.questionId), req.body));
+});
+
+adminUsersRouter.post('/admin/shop/questions/:questionId/reject', validate('body', rejectBody), async (req, res) => {
+  res.json(await rejectQuestion(req.ctx.adminActor!, String(req.params.questionId), req.body.note));
+});
+
+adminUsersRouter.delete('/admin/shop/questions/:questionId', validate('body', rejectBody), async (req, res) => {
+  res.json(await deleteQuestion(req.ctx.adminActor!, String(req.params.questionId), req.body.note));
+});
+
+/** A product's own FAQ: a question and answer the team writes, published at once. */
+adminUsersRouter.post('/admin/shop/items/:itemId/questions', validate('body', productFaqBody), async (req, res) => {
+  res.status(201).json(await addFaq(req.ctx.adminActor!, String(req.params.itemId), req.body));
+});
+
+// ─── Product page banners (RULES R21) ──────────────────────────────────────
+
+adminUsersRouter.get('/admin/shop/banners', async (_req, res) => {
+  res.json(await listBanners());
+});
+
+adminUsersRouter.post('/admin/shop/banners', validate('body', bannerBody), async (req, res) => {
+  res.status(201).json(await createBanner(req.ctx.adminActor!, req.body));
+});
+
+adminUsersRouter.put('/admin/shop/banners/:bannerId', validate('body', bannerPatch), async (req, res) => {
+  res.json(await updateBanner(req.ctx.adminActor!, String(req.params.bannerId), req.body));
+});
+
+adminUsersRouter.delete('/admin/shop/banners/:bannerId', validate('body', bannerDeleteBody), async (req, res) => {
+  res.json(await deleteBanner(req.ctx.adminActor!, String(req.params.bannerId), req.body.note));
 });
 
 // ─── Badges by hand, and telling more than one member ──────────────────────

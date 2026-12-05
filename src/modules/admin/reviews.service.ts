@@ -1,6 +1,7 @@
 import { z } from 'zod';
-import { Errors } from '../../lib/errors.js';
-import { recomputeItemRating } from '../commerce/service.js';
+import { ApiError, Errors } from '../../lib/errors.js';
+import { MediaModel } from '../account/models.js';
+import { recomputeItemRating, reviewPhotoUrl } from '../commerce/service.js';
 import { OrderModel, ReviewModel, ShopItemModel } from '../commerce/models.js';
 import { UserModel } from '../identity/models.js';
 import { AuditLogModel } from '../platform/models.js';
@@ -41,6 +42,8 @@ export const reviewQuery = z.object({
   rating: z.coerce.number().int().min(1).max(5).optional(),
   /** `verified` is a review whose author had bought the thing at the time. */
   verified: z.enum(['any', 'yes', 'no']).default('any'),
+  /** `waiting` is the photo queue (D-130): reviews with a photo the team has not looked at. */
+  photos: z.enum(['any', 'with', 'waiting']).default('any'),
   limit: z.coerce.number().int().min(1).max(100).default(25),
   offset: z.coerce.number().int().min(0).max(100_000).default(0),
   sort: z.enum(['newest', 'oldest', 'lowest', 'highest']).default('newest'),
@@ -66,6 +69,8 @@ export async function listReviews(query: ReviewQuery) {
   if (query.rating) filter.rating = query.rating;
   if (query.verified === 'yes') filter.verified = true;
   if (query.verified === 'no') filter.verified = { $ne: true };
+  if (query.photos === 'with') filter['photos.0'] = { $exists: true };
+  if (query.photos === 'waiting') filter['photos.status'] = 'pending';
 
   const order: Record<string, 1 | -1> =
     query.sort === 'oldest'
@@ -76,13 +81,20 @@ export async function listReviews(query: ReviewQuery) {
           ? { rating: -1, createdAt: -1 }
           : { createdAt: -1 };
 
-  const [rows, total, spread] = await Promise.all([
+  const [rows, total, spread, waiting] = await Promise.all([
     ReviewModel.find(filter).sort(order).skip(query.offset).limit(query.limit).lean(),
     ReviewModel.countDocuments(filter),
     ReviewModel.aggregate<{ _id: number; reviews: number }>([
       { $match: filter },
       { $group: { _id: '$rating', reviews: { $sum: 1 } } },
       { $sort: { _id: 1 } },
+    ]),
+    // Across every review, not this filter: the queue's length is the figure the page leads with.
+    ReviewModel.aggregate<{ n: number }>([
+      { $match: { 'photos.status': 'pending' } },
+      { $unwind: '$photos' },
+      { $match: { 'photos.status': 'pending' } },
+      { $count: 'n' },
     ]),
   ]);
 
@@ -116,6 +128,8 @@ export async function listReviews(query: ReviewQuery) {
     limit: query.limit,
     /** Across the filter, not the page. */
     summary: { reviews: total, average, histogram },
+    /** Review photos waiting for a look, shop-wide (D-130). */
+    photosWaiting: waiting[0]?.n ?? 0,
     data: rows.map(row => {
       const item = itemOf.get(row.itemId);
       const member = memberOf.get(row.userId);
@@ -138,12 +152,67 @@ export async function listReviews(query: ReviewQuery) {
         verified: row.verified ?? false,
         /** They hold an order for it now — which a refund can change. */
         stillHoldsAnOrder: holds.has(`${row.userId}:${row.itemId}`),
+        /** Every photo, whatever its verdict (D-130). A rejected one's bytes are gone, so it has no address. */
+        photos: (row.photos ?? []).map(photo => ({
+          id: photo.id,
+          status: photo.status,
+          url: photo.status === 'rejected' ? null : reviewPhotoUrl(photo.id),
+          at: iso(photo.at),
+        })),
         createdAt: iso((row as { createdAt?: Date }).createdAt),
         updatedAt: iso((row as { updatedAt?: Date }).updatedAt),
       };
     }),
     nextCursor: null,
   };
+}
+
+export const reviewPhotoVerdict = z
+  .object({ status: z.enum(['approved', 'rejected']), note: z.string().trim().max(300).optional() })
+  .strict();
+
+/**
+ * Publishes a review photo, or keeps it off the product page (D-130).
+ *
+ * A rejected photo's bytes are deleted there and then — it might be of a
+ * face, a document, anything nobody should be keeping — and the review
+ * keeps a `rejected` entry so its writer is told it was not published
+ * rather than seeing it quietly vanish. Approving one already rejected is
+ * refused: there is nothing left to show.
+ */
+export async function judgeReviewPhoto(actor: string, reviewId: string, photoId: string, body: z.infer<typeof reviewPhotoVerdict>) {
+  const review = await ReviewModel.findById(reviewId).lean();
+  if (!review) throw Errors.notFound('That review');
+  const photo = (review.photos ?? []).find(entry => entry.id === photoId);
+  if (!photo) throw Errors.notFound('That photo');
+  if (photo.status === body.status) {
+    return { id: reviewId, itemId: review.itemId, photoId, status: photo.status, changed: false, ...(await queueLength()) };
+  }
+  if (photo.status === 'rejected') {
+    throw new ApiError(409, 'PHOTO_GONE', 'That photo was rejected and deleted, so it cannot be published now.');
+  }
+  await ReviewModel.updateOne({ _id: reviewId, 'photos.id': photoId }, { $set: { 'photos.$.status': body.status } });
+  if (body.status === 'rejected') await MediaModel.deleteOne({ _id: photoId, kind: 'review' });
+  await AuditLogModel.create({
+    actorType: 'admin',
+    actorId: actor,
+    action: body.status === 'approved' ? 'shop.review_photo_approved' : 'shop.review_photo_rejected',
+    subjectType: 'review',
+    subjectId: reviewId,
+    before: { photoId, status: photo.status },
+    after: { photoId, status: body.status, note: body.note ?? null },
+  });
+  return { id: reviewId, itemId: review.itemId, photoId, status: body.status, changed: true, ...(await queueLength()) };
+}
+
+async function queueLength(): Promise<{ photosWaiting: number }> {
+  const [row] = await ReviewModel.aggregate<{ n: number }>([
+    { $match: { 'photos.status': 'pending' } },
+    { $unwind: '$photos' },
+    { $match: { 'photos.status': 'pending' } },
+    { $count: 'n' },
+  ]);
+  return { photosWaiting: row?.n ?? 0 };
 }
 
 export const deleteReviewBody = z.object({ reason: z.string().trim().min(3).max(300) }).strict();
@@ -161,6 +230,9 @@ export async function deleteReview(actor: string, reviewId: string, reason: stri
   if (!before) throw Errors.notFound('That review');
 
   await ReviewModel.deleteOne({ _id: reviewId });
+  // Its photos go with it (D-130).
+  const photoIds = (before.photos ?? []).map(photo => photo.id);
+  if (photoIds.length > 0) await MediaModel.deleteMany({ _id: { $in: photoIds }, kind: 'review' });
   await recomputeItemRating(before.itemId);
 
   const item = await ShopItemModel.findById(before.itemId, { ratingAverage: 1, ratingCount: 1 }).lean();

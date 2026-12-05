@@ -31,14 +31,17 @@ const mediaSchema = new Schema(
   {
     _id: { type: String, required: true },
     userId: { type: String, required: true },
-    kind: { type: String, enum: ['avatar'], required: true },
+    /** `review` is a photo with a product review (D-130). */
+    kind: { type: String, enum: ['avatar', 'review'], required: true },
+    /** What it belongs to: the item a review photo is of. */
+    ref: { type: String, default: null },
     contentType: { type: String, required: true },
     bytes: { type: Number, required: true },
     data: { type: Buffer, required: true },
   },
   { timestamps: true, collection: 'media' },
 );
-mediaSchema.index({ userId: 1, kind: 1 });
+mediaSchema.index({ userId: 1, kind: 1, ref: 1 });
 export const MediaModel = model('Media', mediaSchema);
 
 /**

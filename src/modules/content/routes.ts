@@ -5,6 +5,7 @@ import { requireDevice } from '../../middleware/device.js';
 import { Errors } from '../../lib/errors.js';
 import { CONTENT_TOPICS } from './models.js';
 import { referralCards, tipOfTheDay } from './service.js';
+import { homeLayout } from './home.service.js';
 import { markBanner, memberBanners } from '../notifications/campaigns.service.js';
 import { rateLimit } from '../../middleware/rateLimit.js';
 import { markPopup, memberPopups } from './popups.service.js';
@@ -29,6 +30,16 @@ contentRouter.get('/content/tips/:topic', async (req, res) => {
  */
 contentRouter.get('/content/referral-cards', async (req, res) => {
   res.json(await referralCards(req.ctx.timezone));
+});
+
+/**
+ * Home's blocks, top to bottom (RULES P23): which are switched on, in what
+ * order, and the heading over the ones that have one — the panel's App home
+ * page, read live. The same for every member; what fills each block (the
+ * products, the food, the challenges) is that block's own read.
+ */
+contentRouter.get('/content/home', async (_req, res) => {
+  res.json(await homeLayout());
 });
 
 /**

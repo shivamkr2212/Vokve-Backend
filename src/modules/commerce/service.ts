@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { env } from '../../config/env.js';
 import { getConfig } from '../../config/remote.js';
 import { withTransaction } from '../../db/mongo.js';
 import { getKV } from '../../db/redis.js';
@@ -8,6 +9,7 @@ import { localDayOf } from '../../lib/dates.js';
 import { ApiError, Errors } from '../../lib/errors.js';
 import { newId } from '../../lib/ids.js';
 import { logger } from '../../lib/logger.js';
+import { IMAGE_TYPES, sniffImage } from '../../lib/storage.js';
 import {
   capturedPayments, createGatewayOrder, itemModeInForce, knownMethods, methodsForOrder, moneyPaymentsAccepted, offeredMethods, paymentKeyId, paymentProvider,
   shopModeInForce, spendsCoins, verifyPaymentProof,
@@ -20,12 +22,14 @@ import {
   checkoutResultSchema,
   deliveryPreferencesSchema,
   orderSchema,
+  productDeliverySchema,
   quoteSchema,
   reorderResultSchema,
   reviewPageSchema,
   reviewSchema,
   shopCategorySummarySchema,
   shopConfigSchema,
+  shopDepartmentSummarySchema,
   shopItemSchema,
   type Address,
   type AppliedCoupon,
@@ -36,6 +40,7 @@ import {
   type OrderFilter,
   type OrderTimelineEntry,
   type PaymentMode,
+  type ProductDelivery,
   type ReorderResult,
   type TrackingChannel,
   type OrderStatus,
@@ -45,10 +50,12 @@ import {
   type ReviewPage,
   type ShopCategory,
   type ShopCategorySummary,
+  type ShopDepartmentSummary,
   type ShopConfig,
   type ShopItem,
   type ShopSort,
 } from '../../contracts/index.js';
+import { MediaModel } from '../account/models.js';
 import { CoinBalanceModel, CoinLedgerModel } from '../economy/models.js';
 import { UserModel } from '../identity/models.js';
 import { checkRedemption } from '../integrity/economic.service.js';
@@ -59,11 +66,15 @@ import {
   WishlistModel,
 } from './models.js';
 import { attemptRefund, queueRefund, type RefundOutcome } from './refunds.service.js';
-import { ensureShelves } from './shelves.js';
+import { departmentOfShelf, ensureShelves, listDepartmentRows, listedOn, placementsOf } from './shelves.js';
 
 // ─── Config ────────────────────────────────────────────────────────────────
 
-type CommerceConfig = Awaited<ReturnType<typeof getConfig>>['commerce'] & { stepUpThreshold: number };
+type CommerceConfig = Awaited<ReturnType<typeof getConfig>>['commerce'] & {
+  stepUpThreshold: number;
+  /** ⚙ `support.company` — the seller where neither the product nor ⚙ `commerce.sellerName` names one (D-130). */
+  companyName: string;
+};
 
 async function commerceConfig(): Promise<CommerceConfig> {
   const config = await getConfig();
@@ -76,6 +87,7 @@ async function commerceConfig(): Promise<CommerceConfig> {
     paymentMode: shopModeInForce(commerce.paymentMode),
     paymentMethods: coinsOnly ? ['coins'] : commerce.paymentMethods,
     stepUpThreshold: config.coins.stepUpThreshold,
+    companyName: config.support.company,
   };
 }
 
@@ -266,6 +278,8 @@ function settleMoney(goods: number[], coinsValue: number[]): number[] {
 type ItemRow = {
   _id: string; title: string; description: string; price: number; mrp: number | null; category: string; emoji: string; badge: string | null;
   isDeal: boolean; featured: boolean; subcategory: string | null; tags: string[]; sizes: string[]; popularity: number; listedAt: Date; sort: number;
+  /** The other shelves it is listed on (D-127). */
+  alsoIn?: { category: string; subcategory?: string | null }[];
   /** What coins alone buy it for, where an operator set that; null is the price in coins. */
   coinPrice?: number | null;
   /** `coins` / `money` / `mixed`, or null to follow the shop (RULES R11). */
@@ -274,9 +288,64 @@ type ItemRow = {
   colors?: { name: string; hex: string }[]; images?: string[]; imageUrl?: string | null; ribbon?: string | null;
   highlights?: { icon: string; label: string; value: string }[]; features?: { icon: string; title: string; caption?: string }[];
   specs?: { icon: string; label: string; value: string }[];
+  /** The promises around it (D-130). */
+  handlingDays?: number | null;
+  sellerName?: string | null;
+  returnDays?: number | null;
+  warranty?: { summary?: string | null; details?: string | null } | null;
+  manufacturerInfo?: Partial<Record<ManufacturerField, string | null>> | null;
 };
 
-function toItem(row: ItemRow, onHand: number, cfg: CommerceConfig): ShopItem {
+/** The facts under "Manufacturer info" (D-130), in the order the page lists them. */
+export const MANUFACTURER_FIELDS = ['manufacturer', 'packer', 'importer', 'countryOfOrigin', 'genericName', 'netQuantity'] as const;
+type ManufacturerField = (typeof MANUFACTURER_FIELDS)[number];
+
+/** Who sells it (D-130): the product's own seller, the shop's, or the company's name. */
+function sellerOf(row: Pick<ItemRow, 'sellerName'>, cfg: CommerceConfig): string | null {
+  return row.sellerName?.trim() || cfg.sellerName?.trim() || cfg.companyName.trim() || null;
+}
+
+/** Days after delivery it may be sent back: its own figure, or the shop's. 0 is "No return". */
+function returnDaysOf(row: Pick<ItemRow, 'returnDays'>, cfg: CommerceConfig): number {
+  return row.returnDays ?? Math.max(0, cfg.returnWindowDays);
+}
+
+function warrantyOf(row: Pick<ItemRow, 'warranty'>): ShopItem['warranty'] {
+  const summary = row.warranty?.summary?.trim();
+  return summary ? { summary, details: row.warranty?.details?.trim() || null } : null;
+}
+
+function manufacturerInfoOf(row: Pick<ItemRow, 'manufacturerInfo'>): ShopItem['manufacturerInfo'] {
+  const info = row.manufacturerInfo;
+  if (!info) return null;
+  const out = Object.fromEntries(MANUFACTURER_FIELDS.map(field => [field, info[field]?.trim() || null])) as Record<ManufacturerField, string | null>;
+  return Object.values(out).some(Boolean) ? out : null;
+}
+
+/**
+ * The list price in coins (D-130), at the rate the coin price was worked
+ * out at — so "₹1,199" struck beside "3,196 coins" never compares two
+ * different things. Null with no discount.
+ */
+function mrpCoinsOf(row: Pick<ItemRow, 'price' | 'mrp'>, coinPrice: number): number | null {
+  if (row.mrp == null || row.mrp <= row.price || coinPrice <= 0) return null;
+  return Math.round((coinPrice * row.mrp) / row.price);
+}
+
+/**
+ * The departments an item is found in (D-127): its own shelf's first, then
+ * those of the other shelves it is listed on, each once.
+ */
+function departmentsOf(row: ItemRow, places: Map<string, string | null>): string[] {
+  const out: string[] = [];
+  for (const place of placementsOf(row)) {
+    const department = places.get(place.category);
+    if (department && !out.includes(department)) out.push(department);
+  }
+  return out;
+}
+
+function toItem(row: ItemRow, onHand: number, cfg: CommerceConfig, places: Map<string, string | null>): ShopItem {
   const mode = modeOf(row, cfg);
   const coinPrice = coinPriceOf(row, cfg);
   return shopItemSchema.parse({
@@ -285,15 +354,20 @@ function toItem(row: ItemRow, onHand: number, cfg: CommerceConfig): ShopItem {
     coinPrice, coinGoal: coinGoalFor(row.price, mode, coinPrice, cfg),
     paymentMode: mode, category: row.category,
     emoji: row.emoji, badge: row.badge, isDeal: row.isDeal, inStock: onHand > 0,
-    featured: row.featured, subcategory: row.subcategory, tags: row.tags ?? [], sizes: row.sizes ?? [],
+    featured: row.featured, subcategory: row.subcategory, departments: departmentsOf(row, places), tags: row.tags ?? [], sizes: row.sizes ?? [],
     rating: { average: row.ratingAverage ?? 0, count: row.ratingCount ?? 0 },
     images: row.images?.length ? row.images : row.imageUrl ? [row.imageUrl] : [],
     ribbon: row.ribbon ?? null, colors: row.colors ?? [],
     highlights: row.highlights ?? [], features: row.features ?? [], specs: row.specs ?? [],
+    mrpCoins: mrpCoinsOf(row, coinPrice), returnDays: returnDaysOf(row, cfg), seller: sellerOf(row, cfg),
+    warranty: warrantyOf(row), manufacturerInfo: manufacturerInfoOf(row),
   });
 }
 
 export interface CatalogueQuery {
+  /** Everything listed on any shelf under this department (D-127). */
+  department?: string;
+  /** Listed on this shelf — as its own place or one of its others. */
   category?: ShopCategory;
   subcategory?: string;
   deals?: boolean;
@@ -338,7 +412,7 @@ function searchFilter(q: string): Record<string, unknown> | null {
   return {
     $and: words.map(word => {
       const re = new RegExp(word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
-      return { $or: [{ title: re }, { description: re }, { tags: re }, { subcategory: re }] };
+      return { $or: [{ title: re }, { description: re }, { tags: re }, { subcategory: re }, { 'alsoIn.subcategory': re }] };
     }),
   };
 }
@@ -351,8 +425,21 @@ function searchFilter(q: string): Record<string, unknown> | null {
  */
 export async function listItems(query: CatalogueQuery = {}): Promise<{ data: ShopItem[]; nextCursor: string | null; total: number }> {
   const filter: Record<string, unknown> = { active: true };
-  if (query.category) filter.category = query.category;
-  if (query.subcategory) filter.subcategory = query.subcategory;
+  const places = await departmentOfShelf();
+  // Where it is listed, not only where it is filed (D-127): a tee on Men ›
+  // Clothing that is also listed under Sports › Running is on both pages.
+  // Each narrowing is its own clause of an `$and`, because each is an `$or`
+  // and two of them on one object would overwrite each other.
+  const where: Record<string, unknown>[] = [];
+  if (query.category) {
+    where.push(listedOn(query.category, query.subcategory ?? null));
+  } else if (query.subcategory) {
+    where.push({ $or: [{ subcategory: query.subcategory }, { 'alsoIn.subcategory': query.subcategory }] });
+  }
+  if (query.department) {
+    const shelves = [...places.entries()].filter(([, department]) => department === query.department).map(([slug]) => slug);
+    where.push(listedOn(shelves));
+  }
   if (query.deals) filter.isDeal = true;
   if (query.featured) filter.featured = true;
   if (query.minPrice !== undefined || query.maxPrice !== undefined) {
@@ -363,7 +450,8 @@ export async function listItems(query: CatalogueQuery = {}): Promise<{ data: Sho
   }
   if (query.minRating !== undefined) filter.ratingAverage = { $gte: query.minRating };
   const search = query.q ? searchFilter(query.q) : null;
-  if (search) Object.assign(filter, search);
+  if (search) where.push(...(search.$and as Record<string, unknown>[]));
+  if (where.length > 0) filter.$and = where;
 
   const [cfg, rows, stock] = await Promise.all([
     commerceConfig(),
@@ -371,7 +459,7 @@ export async function listItems(query: CatalogueQuery = {}): Promise<{ data: Sho
     ShopInventoryModel.find({}, { onHand: 1 }).lean(),
   ]);
   const onHand = new Map(stock.map(s => [s._id, s.onHand]));
-  let items = rows.map(row => toItem(row as unknown as ItemRow, onHand.get(row._id) ?? 0, cfg));
+  let items = rows.map(row => toItem(row as unknown as ItemRow, onHand.get(row._id) ?? 0, cfg, places));
   if (query.inStock) items = items.filter(item => item.inStock);
 
   const limit = Math.min(100, Math.max(1, query.limit ?? 20));
@@ -382,41 +470,84 @@ export async function listItems(query: CatalogueQuery = {}): Promise<{ data: Sho
 }
 
 /**
- * What each shelf holds, for the home tiles and a category page's chips.
+ * What each shelf holds, for the home tiles and a category page's chips —
+ * and the departments the shelves hang under, so one read draws the tree.
  *
  * The shelves are rows an operator writes, so this carries each one's label
  * and icon as well as its counts: the app draws a shelf it has never heard
  * of rather than needing a release to learn its name. A retired shelf is
  * left out altogether — it is off the app, not merely empty.
+ *
+ * Counts are of where an item is *listed* (D-127), so a tee filed on Men ›
+ * Clothing and also listed under Sports › Running is one on each shelf —
+ * the page the tile opens shows exactly that many. A department counts
+ * each item once however many of its shelves list it, and a department
+ * with nothing under it is left out: a tab that opens on an empty page is
+ * a tab that should not be there yet.
  */
-export async function listCategories(): Promise<ShopCategorySummary[]> {
-  const [shelves, rows, stock] = await Promise.all([
+export async function shopTree(): Promise<{ categories: ShopCategorySummary[]; departments: ShopDepartmentSummary[] }> {
+  const [shelves, departments, rows, stock] = await Promise.all([
     ensureShelves(),
-    ShopItemModel.find({ active: true }, { category: 1, subcategory: 1, sort: 1 }).sort({ sort: 1 }).lean(),
+    listDepartmentRows(),
+    ShopItemModel.find({ active: true }, { category: 1, subcategory: 1, alsoIn: 1, sort: 1 }).sort({ sort: 1 }).lean(),
     ShopInventoryModel.find({}, { onHand: 1 }).lean(),
   ]);
   const onHand = new Map(stock.map(s => [s._id, s.onHand]));
-  return shelves
+  const live = new Map(departments.filter(row => row.active).map(row => [row._id, row]));
+  const listed = rows.map(row => ({ id: row._id, places: placementsOf(row) }));
+
+  const categories = shelves
     .filter(shelf => shelf.active)
     .map(shelf => {
-      const mine = rows.filter(r => r.category === shelf._id);
+      const mine = listed.filter(row => row.places.some(place => place.category === shelf._id));
       // The shelf's own order, and only the names it still lists: a
       // subcategory an operator deleted is off the chips even while an
       // item somewhere is being tidied up.
       const subcategories = shelf.subcategories
         .filter(sub => sub.active)
-        .map(sub => ({ name: sub.name, count: mine.filter(r => r.subcategory === sub.name).length }))
+        .map(sub => ({
+          name: sub.name,
+          count: mine.filter(row => row.places.some(place => place.category === shelf._id && place.subcategory === sub.name)).length,
+        }))
         .filter(sub => sub.count > 0);
       return shopCategorySummarySchema.parse({
         category: shelf._id,
         label: shelf.name,
         icon: shelf.icon,
         sort: shelf.sort,
+        // A shelf under a retired department reads as unplaced, so it is
+        // still somewhere a member can reach.
+        department: shelf.department && live.has(shelf.department) ? shelf.department : null,
+        imageUrl: shelf.imageUrl,
         count: mine.length,
-        inStock: mine.filter(r => (onHand.get(r._id) ?? 0) > 0).length,
+        inStock: mine.filter(row => (onHand.get(row.id) ?? 0) > 0).length,
         subcategories,
       });
     });
+
+  const tree = [...live.values()]
+    .map(department => {
+      const under = categories.filter(shelf => shelf.department === department._id);
+      const slugs = new Set(under.map(shelf => shelf.category));
+      const count = listed.filter(row => row.places.some(place => slugs.has(place.category))).length;
+      return shopDepartmentSummarySchema.parse({
+        department: department._id,
+        label: department.name,
+        icon: department.icon,
+        imageUrl: department.imageUrl,
+        sort: department.sort,
+        count,
+        categories: under.filter(shelf => shelf.count > 0).map(shelf => shelf.category),
+      });
+    })
+    .filter(department => department.count > 0);
+
+  return { categories, departments: tree };
+}
+
+/** The shelves alone, for a caller that has no use for the departments. */
+export async function listCategories(): Promise<ShopCategorySummary[]> {
+  return (await shopTree()).categories;
 }
 
 export async function getItem(id: string): Promise<ShopItem> {
@@ -424,21 +555,22 @@ export async function getItem(id: string): Promise<ShopItem> {
     commerceConfig(), ShopItemModel.findOne({ _id: id, active: true }).lean(), ShopInventoryModel.findById(id).lean(),
   ]);
   if (!row) throw Errors.notFound('That item');
-  return toItem(row as unknown as ItemRow, stock?.onHand ?? 0, cfg);
+  return toItem(row as unknown as ItemRow, stock?.onHand ?? 0, cfg, await departmentOfShelf());
 }
 
 /** Several items at once, with stock, in the order asked for; missing ids are skipped. */
 async function loadItems(ids: string[], cfg: CommerceConfig): Promise<Map<string, { item: ShopItem; onHand: number; row: ItemRow }>> {
   const unique = [...new Set(ids)];
-  const [rows, stock] = await Promise.all([
+  const [rows, stock, places] = await Promise.all([
     ShopItemModel.find({ _id: { $in: unique }, active: true }).lean(),
     ShopInventoryModel.find({ _id: { $in: unique } }, { onHand: 1 }).lean(),
+    departmentOfShelf(),
   ]);
   const onHand = new Map(stock.map(s => [s._id, s.onHand]));
   const out = new Map<string, { item: ShopItem; onHand: number; row: ItemRow }>();
   for (const row of rows) {
     const units = onHand.get(row._id) ?? 0;
-    out.set(row._id, { item: toItem(row as unknown as ItemRow, units, cfg), onHand: units, row: row as unknown as ItemRow });
+    out.set(row._id, { item: toItem(row as unknown as ItemRow, units, cfg, places), onHand: units, row: row as unknown as ItemRow });
   }
   return out;
 }
@@ -470,6 +602,34 @@ function snapshotAddress(row: Pick<AddressRow, 'label' | 'name' | 'phone' | 'lin
 }
 
 /** Default first, then newest — the order the picker shows them in. */
+/**
+ * A product page's "Delivery details" (D-130) for one member: where it
+ * would go — the address asked for, else their default, else their newest
+ * — when it would get there, who sells it, whether it can go back, and its
+ * warranty. The window is the one `checkout` would place an order to that
+ * address with today, so the page and the order never promise two dates.
+ */
+export async function productDelivery(userId: string, itemId: string, addressId?: string, now = new Date()): Promise<ProductDelivery> {
+  const [cfg, row, rows] = await Promise.all([
+    commerceConfig(),
+    ShopItemModel.findOne({ _id: itemId, active: true }).lean<ItemRow | null>(),
+    AddressModel.find({ userId, deletedAt: null }).sort({ isDefault: -1, createdAt: -1 }).lean(),
+  ]);
+  if (!row) throw Errors.notFound('That item');
+  const chosen = (addressId ? rows.find(entry => entry._id === addressId) : undefined) ?? rows[0] ?? null;
+  const window = deliveryWindowFrom(now, cfg, chosen?.postalCode ?? null, row.handlingDays ?? 0);
+  const days = returnDaysOf(row, cfg);
+  const seller = sellerOf(row, cfg);
+  return productDeliverySchema.parse({
+    address: chosen ? toAddress(chosen as AddressRow) : null,
+    window: { from: window.from.toISOString(), to: window.to.toISOString() },
+    zone: window.zone,
+    seller: seller ? { name: seller, note: row.sellerName?.trim() ? null : cfg.sellerNote } : null,
+    returns: { days, note: days > 0 ? (days === cfg.returnWindowDays ? cfg.returnsNote : null) : cfg.noReturnNote },
+    warranty: warrantyOf(row),
+  });
+}
+
 export async function listAddresses(userId: string): Promise<Address[]> {
   const rows = await AddressModel.find({ userId, deletedAt: null }).sort({ isDefault: -1, createdAt: -1 }).lean();
   return rows.map(r => toAddress(r as AddressRow));
@@ -646,18 +806,107 @@ export const reviewBody = z.object({
   rating: z.number().int().min(1).max(5),
   title: z.string().trim().max(80).optional().nullable(),
   body: z.string().trim().min(10, 'Say a little more — at least ten characters.').max(1000),
+  /**
+   * The photos, by the ids `POST /shop/items/:id/reviews/photos` gave back,
+   * in the order they are shown (D-130). Left out, the photos stay as they
+   * were — a build from before photos edits the words without losing them.
+   */
+  photos: z.array(z.string().trim().min(1).max(64)).max(10).optional(),
 }).strict();
 export type ReviewBody = z.infer<typeof reviewBody>;
 
 export type ReviewSort = 'recent' | 'top';
 
-type ReviewRow = { _id: string; itemId: string; userId: string; authorName: string; rating: number; title: string | null; body: string; verified: boolean; createdAt: Date; updatedAt: Date };
+type ReviewPhotoRow = { id: string; status: 'approved' | 'pending' | 'rejected'; at?: Date };
+type ReviewRow = {
+  _id: string; itemId: string; userId: string; authorName: string; rating: number; title: string | null; body: string; verified: boolean;
+  photos?: ReviewPhotoRow[]; createdAt: Date; updatedAt: Date;
+};
+
+/** Where the app fetches a review photo from (D-130). Served without a session, like an avatar (RULES P10). */
+export function reviewPhotoUrl(id: string): string {
+  return `${env.PUBLIC_BASE_URL.replace(/\/+$/, '')}/v1/media/reviews/${id}`;
+}
+
+/** The photos a reader may see: the approved ones, and all of their own. */
+function photosFor(row: ReviewRow, readerId: string | null): Review['photos'] {
+  const mine = row.userId === readerId;
+  return (row.photos ?? [])
+    .filter(photo => mine || photo.status === 'approved')
+    .map(photo => ({ id: photo.id, url: reviewPhotoUrl(photo.id), status: photo.status }));
+}
 
 function toReview(row: ReviewRow, readerId: string | null): Review {
   return reviewSchema.parse({
     id: row._id, itemId: row.itemId, rating: row.rating, title: row.title ?? null, body: row.body, authorName: row.authorName,
-    verified: row.verified, mine: row.userId === readerId, createdAt: row.createdAt.toISOString(), updatedAt: row.updatedAt.toISOString(),
+    verified: row.verified, mine: row.userId === readerId, photos: photosFor(row, readerId),
+    createdAt: row.createdAt.toISOString(), updatedAt: row.updatedAt.toISOString(),
   });
+}
+
+/** The newest published photos on an item, and how many there are — the "Customer photos" strip (D-130). */
+async function customerPhotos(itemId: string, limit = 12): Promise<{ photos: ReviewPage['photos']; photoCount: number }> {
+  const [result] = await ReviewModel.aggregate<{ latest: { _id: string; id: string }[]; total: { n: number }[] }>([
+    { $match: { itemId, 'photos.status': 'approved' } },
+    { $unwind: '$photos' },
+    { $match: { 'photos.status': 'approved' } },
+    { $sort: { 'photos.at': -1, _id: 1 } },
+    { $facet: { latest: [{ $limit: limit }, { $project: { _id: 1, id: '$photos.id' } }], total: [{ $count: 'n' }] } },
+  ]);
+  return {
+    photos: (result?.latest ?? []).map(entry => ({ url: reviewPhotoUrl(entry.id), reviewId: entry._id })),
+    photoCount: result?.total[0]?.n ?? 0,
+  };
+}
+
+/** What the write page may attach (⚙ `productPage.reviewPhoto*`). */
+async function photoRules(): Promise<ReviewPage['photoRules']> {
+  const page = (await getConfig()).productPage;
+  return { max: page.reviewPhotosMax, maxKb: page.reviewPhotoMaxKb, needsApproval: page.reviewPhotosNeedApproval };
+}
+
+export const reviewPhotoBody = z.object({
+  contentType: z.enum(IMAGE_TYPES),
+  /** The photo, base64, without a `data:` prefix — the way an avatar is sent (RULES P10). */
+  data: z.string().min(1, 'Choose a photo').max(8_000_000),
+}).strict();
+
+/** Loose uploads — sent, never saved on a review — older than this are swept on the member's next upload. */
+const LOOSE_PHOTO_MS = 24 * 3600 * 1000;
+
+/**
+ * Stores one photo for the member's review of an item (D-130) and hands
+ * back its id, which the review then names. The bytes are sniffed like an
+ * avatar's: the declared type is a header anybody can write. A member may
+ * have a couple of reviews' worth waiting to be saved and no more, so the
+ * endpoint is not a free image host.
+ */
+export async function uploadReviewPhoto(userId: string, itemId: string, body: z.infer<typeof reviewPhotoBody>, now = new Date()): Promise<{ id: string; url: string }> {
+  const page = (await getConfig()).productPage;
+  if (page.reviewPhotosMax <= 0) throw new ApiError(403, 'REVIEW_PHOTOS_OFF', 'Photos cannot be added to reviews right now.');
+  if (!(await ShopItemModel.exists({ _id: itemId, active: true }))) throw Errors.notFound('That item');
+
+  const buffer = Buffer.from(body.data, 'base64');
+  if (buffer.length === 0) throw Errors.validation({ data: 'That photo could not be read.' });
+  if (buffer.length > page.reviewPhotoMaxKb * 1024) {
+    throw new ApiError(413, 'PHOTO_TOO_LARGE', `Photos must be under ${page.reviewPhotoMaxKb} KB.`, { maxKb: page.reviewPhotoMaxKb, bytes: buffer.length });
+  }
+  const actual = sniffImage(buffer);
+  if (!actual || actual !== body.contentType) throw Errors.validation({ data: 'That file is not a JPEG, PNG or WebP image.' });
+
+  const review = await ReviewModel.findOne({ itemId, userId }, { photos: 1 }).lean<{ photos?: ReviewPhotoRow[] } | null>();
+  const onReview = new Set((review?.photos ?? []).map(photo => photo.id));
+  const mine = await MediaModel.find({ userId, kind: 'review', ref: itemId }, { _id: 1, createdAt: 1 }).lean<{ _id: string; createdAt: Date }[]>();
+  const loose = mine.filter(row => !onReview.has(row._id));
+  const stale = loose.filter(row => now.getTime() - row.createdAt.getTime() > LOOSE_PHOTO_MS).map(row => row._id);
+  if (stale.length > 0) await MediaModel.deleteMany({ _id: { $in: stale } });
+  if (loose.length - stale.length >= page.reviewPhotosMax * 2) {
+    throw new ApiError(429, 'TOO_MANY_PHOTOS', 'Save your review with the photos you have added first.');
+  }
+
+  const id = newId('rvp');
+  await MediaModel.create({ _id: id, userId, kind: 'review', ref: itemId, contentType: actual, bytes: buffer.length, data: buffer });
+  return { id, url: reviewPhotoUrl(id) };
 }
 
 const REVIEW_SORTS: Record<ReviewSort, Record<string, 1 | -1>> = {
@@ -707,47 +956,85 @@ export async function listReviews(itemId: string, readerId: string | null, sort:
     readerId ? ReviewModel.findOne({ itemId, userId: readerId }).lean() : null,
   ]);
   const page = rows.slice(0, limit);
+  const [strip, rules] = await Promise.all([offset === 0 ? customerPhotos(itemId) : Promise.resolve(null), photoRules()]);
   return reviewPageSchema.parse({
     data: page.map(r => toReview(r as unknown as ReviewRow, readerId)),
     nextCursor: rows.length > limit ? cursorFor(offset + limit) : null,
     summary,
     mine: mine ? toReview(mine as unknown as ReviewRow, readerId) : null,
+    photos: strip?.photos ?? [],
+    photoCount: strip?.photoCount ?? 0,
+    photoRules: rules,
   });
 }
 
 /** What a review is signed with: a first name, never the account. */
-async function authorNameFor(userId: string): Promise<string> {
+export async function authorNameFor(userId: string): Promise<string> {
   const user = await UserModel.findById(userId, { name: 1 }).lean();
   const first = (user?.name ?? '').trim().split(/\s+/)[0];
   return first ? first : 'A VOKVE member';
 }
 
-const BOUGHT_STATUSES: readonly OrderStatus[] = ['placed', 'confirmed', 'shipped', 'delivered'];
+export const BOUGHT_STATUSES: readonly OrderStatus[] = ['placed', 'confirmed', 'shipped', 'delivered'];
 
 /**
  * Creates the reader's review of an item, or replaces it — one per user per
  * item, so a change of mind is an edit rather than a second voice. Whether
  * they bought it is decided now, from their orders, and kept.
  */
-export async function upsertReview(userId: string, itemId: string, body: ReviewBody): Promise<Review> {
+export async function upsertReview(userId: string, itemId: string, body: ReviewBody, now = new Date()): Promise<Review> {
   const exists = await ShopItemModel.exists({ _id: itemId, active: true });
   if (!exists) throw Errors.notFound('That item');
-  const [authorName, bought] = await Promise.all([
+  const [authorName, bought, photos] = await Promise.all([
     authorNameFor(userId),
     OrderModel.exists({ userId, 'items.itemId': itemId, status: { $in: BOUGHT_STATUSES } }),
+    body.photos === undefined ? Promise.resolve(undefined) : reviewPhotosFor(userId, itemId, body.photos, now),
   ]);
   const row = await ReviewModel.findOneAndUpdate(
     { itemId, userId },
-    { $set: { rating: body.rating, title: body.title || null, body: body.body, authorName, verified: Boolean(bought) }, $setOnInsert: { _id: newId('rev') } },
+    {
+      $set: { rating: body.rating, title: body.title || null, body: body.body, authorName, verified: Boolean(bought), ...(photos ? { photos } : {}) },
+      $setOnInsert: { _id: newId('rev') },
+    },
     { upsert: true, new: true },
   ).lean();
+  if (photos) {
+    // Whatever of theirs for this item the review no longer names — taken
+    // off in this edit, or uploaded and never saved — goes now.
+    await MediaModel.deleteMany({ userId, kind: 'review', ref: itemId, _id: { $nin: photos.map(photo => photo.id) } });
+  }
   await recomputeRating(itemId);
   return toReview(row as unknown as ReviewRow, userId);
+}
+
+/**
+ * The photos a review is being saved with (D-130), in order. One already on
+ * the review keeps the verdict it has; a new one must be this member's own
+ * upload for this item, and waits for the team where ⚙ says so.
+ */
+async function reviewPhotosFor(userId: string, itemId: string, ids: string[], now: Date): Promise<ReviewPhotoRow[]> {
+  const page = (await getConfig()).productPage;
+  const wanted = [...new Set(ids)];
+  if (wanted.length > page.reviewPhotosMax) {
+    throw Errors.validation({ photos: page.reviewPhotosMax === 0 ? 'Photos cannot be added to reviews right now.' : `A review can carry up to ${page.reviewPhotosMax} photos.` });
+  }
+  const existing = await ReviewModel.findOne({ itemId, userId }, { photos: 1 }).lean<{ photos?: ReviewPhotoRow[] } | null>();
+  const had = new Map((existing?.photos ?? []).map(photo => [photo.id, photo]));
+  const fresh = wanted.filter(id => !had.has(id));
+  const owned = fresh.length === 0
+    ? []
+    : await MediaModel.find({ _id: { $in: fresh }, userId, kind: 'review', ref: itemId }, { _id: 1 }).lean<{ _id: string }[]>();
+  if (owned.length !== fresh.length) {
+    throw Errors.validation({ photos: 'One of those photos is no longer there. Add it again.' });
+  }
+  const status: ReviewPhotoRow['status'] = page.reviewPhotosNeedApproval ? 'pending' : 'approved';
+  return wanted.map(id => had.get(id) ?? { id, status, at: now });
 }
 
 export async function deleteReview(userId: string, itemId: string): Promise<void> {
   const gone = await ReviewModel.deleteOne({ itemId, userId });
   if (gone.deletedCount === 0) throw Errors.notFound('Your review');
+  await MediaModel.deleteMany({ userId, kind: 'review', ref: itemId });
   await recomputeRating(itemId);
 }
 
@@ -914,7 +1201,9 @@ function buildQuote(lines: PricedLine[], balance: number, coins: CoinsRequest, c
     const discountCoins = Math.min(goodsCoins, Math.floor(couponOff / cfg.coinValuePaise));
     const shippingCoins = coinsFor(shipping, cfg);
     const totalCoins = goodsCoins - discountCoins + shippingCoins;
-    inCoins = { goods: goodsCoins, discount: discountCoins, shipping: shippingCoins, total: totalCoins };
+    // The list prices in coins (D-130), for the breakdown's MRP row.
+    const mrpCoins = lines.reduce((sum, l) => sum + (l.item.mrpCoins ?? l.item.coinPrice) * l.quantity, 0);
+    inCoins = { mrp: Math.max(mrpCoins, goodsCoins), goods: goodsCoins, discount: discountCoins, shipping: shippingCoins, total: totalCoins };
     floor = cap = totalCoins;
   } else {
     cap = perLine.reduce((sum, l, index) => sum + coinsCapFor(l.goods, l.mode, cfg, lineCoinPrice[index]), 0);
@@ -1134,7 +1423,7 @@ type OrderRow = {
   coinsUsed: number; coinsValue: number; payable: number;
   payment: { provider: string | null; method?: PaymentMethod | null; status: string; amount: number; currency: string; providerOrderId: string | null; providerPaymentId: string | null; paidAt: Date | null; expiresAt: Date | null };
   placedAt: Date; updatedAt?: Date; trackingRef: string | null;
-  items: { itemId: string; title: string; emoji: string; quantity: number; size: string | null; color?: string | null; price: number; mrp: number | null }[];
+  items: { itemId: string; title: string; emoji: string; quantity: number; size: string | null; color?: string | null; price: number; mrp: number | null; returnDays?: number | null }[];
   addressSnapshot: Omit<Address, 'id' | 'isDefault'>;
   addressId?: string | null;
   events?: OrderEventRow[];
@@ -1186,16 +1475,25 @@ function timelineOf(row: OrderRow, first: Map<string, Date>): OrderTimelineEntry
   return stops;
 }
 
-/** What the member may still send back, and until when (⚙ `commerce.returnWindowDays`). */
+/**
+ * What the member may still send back, and until when. A line whose
+ * product set its own return days keeps the figure it was ordered with
+ * (D-130); every other line follows ⚙ `commerce.returnWindowDays` as it is
+ * now. The longest is the order's window, and an order of "No return"
+ * products has none.
+ */
 function returnsOf(row: OrderRow, first: Map<string, Date>, cfg: CommerceConfig): Order['returns'] {
-  if (cfg.returnWindowDays <= 0 || !cfg.returnsNote) return null;
+  const days = Math.max(0, ...row.items.map(line => line.returnDays ?? cfg.returnWindowDays));
+  if (days <= 0 || !cfg.returnsNote) return null;
   const deliveredAt = first.get('delivered') ?? null;
-  const until = deliveredAt ? new Date(deliveredAt.getTime() + cfg.returnWindowDays * 86_400_000) : null;
+  const until = deliveredAt ? new Date(deliveredAt.getTime() + days * 86_400_000) : null;
   return {
     eligible: row.status === 'delivered' && until !== null && until.getTime() > Date.now(),
-    windowDays: cfg.returnWindowDays,
+    windowDays: days,
     until: until?.toISOString() ?? null,
-    note: cfg.returnsNote,
+    // The shop's sentence names the shop's days; a window its products set
+    // differently is said in plain words instead.
+    note: days === cfg.returnWindowDays ? cfg.returnsNote : `Returns within ${days} days of delivery (as per policy).`,
   };
 }
 
@@ -1421,11 +1719,47 @@ async function nextOrderNumber(placedAt: Date, timeZone: string): Promise<string
   return `VKV${day}${String(Math.floor(Math.random() * 1_000_000)).padStart(6, '0')}`;
 }
 
-/** When the courier should have it: the day it was placed plus the ⚙ window. */
-function deliveryWindowFrom(placedAt: Date, cfg: CommerceConfig): { from: Date; to: Date } {
+/**
+ * How many days delivery takes to a PIN code (D-130): the first ⚙
+ * `commerce.deliveryZones` entry with a prefix the code starts with, or
+ * the shop-wide ⚙ window. Spaces in a typed PIN are ignored.
+ */
+export function deliveryDaysFor(
+  postalCode: string | null | undefined,
+  cfg: Pick<CommerceConfig, 'deliveryZones' | 'deliveryDaysMin' | 'deliveryDaysMax'>,
+): { min: number; max: number; zone: string | null } {
+  const pin = (postalCode ?? '').replace(/\s+/g, '');
+  // The most exact match wins — a zone for 110001 over one for all of 11.
+  let zone: (typeof cfg.deliveryZones)[number] | undefined;
+  let matched = 0;
+  for (const entry of pin ? cfg.deliveryZones ?? [] : []) {
+    for (const prefix of entry.pinPrefixes) {
+      const start = String(prefix);
+      if (pin.startsWith(start) && start.length > matched) {
+        zone = entry;
+        matched = start.length;
+      }
+    }
+  }
+  const min = Math.max(0, zone?.daysMin ?? cfg.deliveryDaysMin);
+  return { min, max: Math.max(min, zone?.daysMax ?? cfg.deliveryDaysMax), zone: zone?.name ?? null };
+}
+
+/**
+ * When the courier should have it: the day it was placed plus the window
+ * for where it goes (D-130), and the longest extra time any of its
+ * products needs to be sent (`handlingDays`).
+ */
+function deliveryWindowFrom(
+  placedAt: Date,
+  cfg: CommerceConfig,
+  postalCode: string | null = null,
+  handlingDays = 0,
+): { from: Date; to: Date; zone: string | null } {
   const day = (days: number) => new Date(placedAt.getTime() + days * 86_400_000);
-  const min = Math.max(0, cfg.deliveryDaysMin);
-  return { from: day(min), to: day(Math.max(min, cfg.deliveryDaysMax)) };
+  const days = deliveryDaysFor(postalCode, cfg);
+  const extra = Math.max(0, Math.floor(handlingDays));
+  return { from: day(days.min + extra), to: day(days.max + extra), zone: days.zone };
 }
 
 /**
@@ -1634,7 +1968,7 @@ export async function checkout(input: CheckoutInput): Promise<CheckoutResult> {
   const orderId = newId('ord');
   const now = new Date();
   const number = await nextOrderNumber(now, input.timezone ?? config.locale.timezone);
-  const window = deliveryWindowFrom(now, cfg);
+  const window = deliveryWindowFrom(now, cfg, address.postalCode, Math.max(0, ...priced.map(l => l.row.handlingDays ?? 0)));
   const snapshot = snapshotAddress(address);
   const coinsMc = toMilli(q.coinsApplied);
   const pending = q.payable > 0;
@@ -1723,6 +2057,9 @@ export async function checkout(input: CheckoutInput): Promise<CheckoutResult> {
       items: priced.map((l, index) => ({
         itemId: l.item.id, title: l.item.title, emoji: l.item.emoji, image: l.item.images[0] ?? null, coinPrice: l.item.coinPrice,
         quantity: l.quantity, size: l.size, color: l.color, price: l.item.price, mrp: l.item.mrp,
+        // Only a product's own figure is kept (D-130); one that follows the
+        // shop keeps following it, so the shop-wide switch still reaches it.
+        ...(l.row.returnDays != null ? { returnDays: l.row.returnDays } : {}),
         coinsUsed: q.lines[index].coinsUsed, coinsValue: q.lines[index].coinsValue, moneyPaid: q.lines[index].moneyPaid,
       })),
       addressSnapshot: snapshot, addressId: address._id, placedAt: now, ledgerId,

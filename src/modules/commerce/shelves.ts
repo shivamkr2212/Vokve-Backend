@@ -1,4 +1,4 @@
-import { ShopCategoryModel, ShopItemModel } from './models.js';
+import { ShopCategoryModel, ShopDepartmentModel, ShopItemModel } from './models.js';
 
 /**
  * The shelves, as both halves of the shop read them (RULES R9).
@@ -23,8 +23,25 @@ export type Shelf = {
   icon: string;
   sort: number;
   active: boolean;
+  /** The department it hangs under (D-127); null for one nobody has placed. */
+  department: string | null;
+  imageUrl: string | null;
   subcategories: { name: string; sort: number; active: boolean }[];
 };
+
+/** The top of the tree (D-127): Men, Women, Kids, Sports. */
+export type Department = {
+  _id: string;
+  name: string;
+  description: string;
+  icon: string;
+  imageUrl: string | null;
+  sort: number;
+  active: boolean;
+};
+
+/** One place an item is listed: a shelf, and optionally a subcategory on it. */
+export type Placement = { category: string; subcategory: string | null };
 
 /** The four the shop opened with, and the icon each was drawn with in the app. */
 export const DEFAULT_SHELVES = [
@@ -77,7 +94,7 @@ export async function ensureShelves(): Promise<Shelf[]> {
     // A fresh database gets the four the shop opened with, so the panel is
     // never a blank page an operator has to populate before listing a thing.
     ...(rows.length === 0
-      ? DEFAULT_SHELVES.map(shelf => ({ ...shelf, description: '', active: true, subcategories: [] }))
+      ? DEFAULT_SHELVES.map(shelf => ({ ...shelf, description: '', active: true, department: null, imageUrl: null, subcategories: [] }))
       : []),
     ...used
       .filter(entry => entry._id && !have.has(entry._id))
@@ -88,6 +105,8 @@ export async function ensureShelves(): Promise<Shelf[]> {
         icon: 'category',
         sort: 100 + index,
         active: true,
+        department: null,
+        imageUrl: null,
         subcategories: [],
       })),
   ].filter((shelf, index, all) => all.findIndex(other => other._id === shelf._id) === index);
@@ -121,8 +140,70 @@ export async function ensureShelves(): Promise<Shelf[]> {
     icon: row.icon ?? 'category',
     sort: row.sort ?? 0,
     active: row.active !== false,
+    department: row.department ?? null,
+    imageUrl: row.imageUrl ?? null,
     subcategories: (row.subcategories ?? [])
       .map(sub => ({ name: sub.name, sort: sub.sort ?? 0, active: sub.active !== false }))
       .sort((a, b) => a.sort - b.sort || a.name.localeCompare(b.name)),
   }));
+}
+
+/** Every department, in the order they are drawn. */
+export async function listDepartmentRows(): Promise<Department[]> {
+  const rows = await ShopDepartmentModel.find({}).sort({ sort: 1, name: 1 }).lean();
+  return rows.map(row => ({
+    _id: row._id,
+    name: row.name,
+    description: row.description ?? '',
+    icon: row.icon ?? 'category',
+    imageUrl: row.imageUrl ?? null,
+    sort: row.sort ?? 0,
+    active: row.active !== false,
+  }));
+}
+
+/**
+ * Which live department each shelf hangs under, for a list of items to say
+ * where it is found (D-127). One small read — a few dozen shelves — so the
+ * catalogue does not run the catch-up writes of `ensureShelves` just to
+ * label its rows. A shelf under a retired department reads as unplaced.
+ */
+export async function departmentOfShelf(): Promise<Map<string, string | null>> {
+  const [shelves, departments] = await Promise.all([
+    ShopCategoryModel.find({}, { department: 1 }).lean(),
+    ShopDepartmentModel.find({ active: { $ne: false } }, { _id: 1 }).lean(),
+  ]);
+  const live = new Set(departments.map(row => row._id));
+  return new Map(shelves.map(row => [row._id, row.department && live.has(row.department) ? row.department : null]));
+}
+
+/** Every place an item is listed, its own shelf first and no place twice. */
+export function placementsOf(item: {
+  category: string;
+  subcategory?: string | null;
+  alsoIn?: { category: string; subcategory?: string | null }[] | null;
+}): Placement[] {
+  const out: Placement[] = [{ category: item.category, subcategory: item.subcategory ?? null }];
+  for (const extra of item.alsoIn ?? []) {
+    const place = { category: extra.category, subcategory: extra.subcategory ?? null };
+    if (!out.some(seen => seen.category === place.category && seen.subcategory === place.subcategory)) out.push(place);
+  }
+  return out;
+}
+
+/**
+ * The Mongo filter for "listed on this shelf" — or on this subcategory of
+ * it — whether as the item's own place or as one of its others (D-127).
+ */
+export function listedOn(category: string | readonly string[], subcategory?: string | null): Record<string, unknown> {
+  const shelf = typeof category === 'string' ? category : { $in: [...category] };
+  if (subcategory) {
+    return {
+      $or: [
+        { category: shelf, subcategory },
+        { alsoIn: { $elemMatch: { category: shelf, subcategory } } },
+      ],
+    };
+  }
+  return { $or: [{ category: shelf }, { 'alsoIn.category': shelf }] };
 }

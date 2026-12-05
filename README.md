@@ -656,6 +656,24 @@ between windows and an impression budget count **views** (the pop-up on
 screen), once per member per pop-up per 30 s. Pictures go on the media
 library's `promo` shelf; one a pop-up uses cannot be deleted.
 
+### Home's layout (RULES P23)
+
+Which blocks the app's Home draws, in what order, under which heading, is
+⚙ `home.sections` — the panel's App home page, or by hand:
+
+```sh
+curl -s "$A/content/home" -H "authorization: Bearer $TOKEN" -H "x-vokve-device-id: $DEVICE" | jq   # what a phone is served
+curl -s -X PUT "$A/admin/config" -H "$K" -H 'content-type: application/json' \
+  -d '{"set":{"home.sections":[{"id":"products","enabled":true,"title":"Spend your coins"},{"id":"stepGoal","enabled":true,"title":null}]},"note":"products first"}'
+curl -s -X PUT "$A/admin/config" -H "$K" -H 'content-type: application/json' -d '{"reset":["home.sections"]}'   # back to the shipped order
+```
+
+A list that leaves a block out is given it on read, after its shipped
+neighbour; to hide a block, save it with `"enabled": false`. The two
+recommendation shelves are `GET /shop/suggestions` (R19) and
+`GET /nutrition/suggestions` (N12) — tune them under `commerce.recommend`
+and `nutrition.recommend`.
+
 ## Turning the step pipeline’s knobs
 
 Everything that decides what happens to a member’s steps was already config —
@@ -1018,6 +1036,35 @@ curl -s -X POST $A/admin/shop/categories/move -H "$K" -H 'Content-Type: applicat
   -d '{"ids":["cap","socks"],"category":"accessories","subcategory":"Bags"}' | jq '{moved, missing}'
 ```
 
+### Departments: the top of the tree (D-127)
+
+Shelves hang under departments — Men, Women, Kids, Sports — so the shop reads
+Department › Shelf › Subcategory. An item is filed on one shelf and may be
+listed on up to ten more (`alsoIn`); the app's counts and filters go by where
+it is listed.
+
+```sh
+# the tree as the app gets it: shelves in `data`, departments beside them
+curl -s "$B/shop/categories" -H "authorization: Bearer <access>" -H "x-vokve-device-id: dev_…" \
+  | jq '{departments: [.departments[] | {department, label, count, categories}]}'
+curl -s "$B/shop/items?department=men&limit=5" -H "authorization: Bearer <access>" -H "x-vokve-device-id: dev_…" | jq '.total'
+
+# "Load the standard structure": adds only what is missing, twice is harmless
+curl -s -X POST $A/admin/shop/departments/starter -H "$K" -H 'Content-Type: application/json' -d '{}' | jq '.created'
+
+# a department, a shelf under it, a product shown in two places
+curl -s -X POST $A/admin/shop/departments -H "$K" -H 'Content-Type: application/json' \
+  -d '{"name":"Outdoor","icon":"mountain"}' | jq '{created, slug}'
+curl -s -X POST $A/admin/shop/categories -H "$K" -H 'Content-Type: application/json' \
+  -d '{"name":"Camping","department":"outdoor","imageUrl":"camping-tile"}' | jq '.data[] | select(.category=="camping") | {path, imageUrl}'
+curl -s -X PUT $A/admin/shop/items/tee -H "$K" -H 'Content-Type: application/json' \
+  -d '{"alsoIn":[{"category":"women-clothing","subcategory":"T-shirts & Tops"}]}' | jq '.item.alsoIn'
+
+# move a department along the row, or delete it (its shelves go under another, or under none)
+curl -s -X POST $A/admin/shop/departments/kids/reorder -H "$K" -H 'Content-Type: application/json' -d '{"direction":"up"}' | jq '[.departments[].department]'
+curl -s -X DELETE $A/admin/shop/departments/outdoor -H "$K" -H 'Content-Type: application/json' -d '{"moveTo":"sports"}' | jq '{deleted, moved, movedTo}'
+```
+
 The shelves were a zod enum until an operator needed a fifth one. They are
 rows in `shop_categories` now, and `GET /shop/categories` sends the app each
 shelf's **label** and **icon** beside its counts — so a shelf added this
@@ -1049,6 +1096,24 @@ and adds any subcategory typed onto an item that its shelf does not list.
 
 Neither touches a basket or an order: a basket keys on the item's slug, and an
 order carries its own snapshot.
+
+### A hundred demo products, for testing (D-129)
+
+Never in the seed — the seed runs on every deploy, production included.
+`src/seed/demoCatalogue.ts` holds them; the script writes the standard
+structure and then the products, through the same code as the panel's
+"Load the standard structure" and sheet import.
+
+```sh
+npm run shop:demo                  # the database it would write to, and what it would do
+npm run shop:demo -- --apply       # the tree + 100 products; run again after uploading photos
+npm run shop:demo -- --remove      # those 100 out again (one an order holds is retired instead)
+```
+
+The photos (`<id>-1.jpg`, `-2`, `-3`) are not in the repo: upload the folder
+on the panel's Images page and they attach by name. A re-run updates the
+products but leaves stock and popularity alone, and only gives photos to a
+product that has none.
 
 ## Coupons (RULES R16)
 
@@ -1167,6 +1232,99 @@ member's orders and is deliberately never revisited, so a review written after
 buying stays a buyer's review even if the order was later refunded;
 `stillHoldsAnOrder` is the live question beside it, for whoever is judging the
 review.
+
+## The product page: shelves, banners, questions (RULES R21, R22 · D-128)
+
+```sh
+# everything under the item in one read — layout, banners, four shelves.
+# This read is also the "view": it counts the open and feeds Recently viewed.
+curl -s "$B/shop/items/tee/related" -H "authorization: Bearer <access>" -H "x-vokve-device-id: dev_…" \
+  | jq '{sections: [.sections[] | select(.enabled) | .id], offers: [.offers[].id], promotions: [.promotions[].id],
+         similar: [.similar[].id], moreForYou: [.moreForYou[].id], recommended: [.recommended[].id], recentlyViewed: [.recentlyViewed[].id]}'
+curl -s -X POST "$B/shop/banners/<bannerId>/tap" -H "authorization: Bearer <access>" -H "x-vokve-device-id: dev_…" | jq
+
+# questions: answered ones for everybody, the asker's own while they wait
+curl -s "$B/shop/items/tee/questions?limit=3" -H "authorization: Bearer <access>" -H "x-vokve-device-id: dev_…" | jq '{total, data: [.data[] | {question, status, answer}]}'
+curl -s -X POST "$B/shop/items/tee/questions" -H "authorization: Bearer <access>" -H "x-vokve-device-id: dev_…" \
+  -H 'Content-Type: application/json' -d '{"question":"Does it shrink after washing?"}' | jq '.status'   # → "pending"
+
+# the panel's queue, oldest first; answer it (publishes, tells the asker once), or keep it off the page
+curl -s "$A/admin/shop/questions?state=pending" -H "$K" | jq '{counts, data: [.data[] | {id, question, item: .item.id}]}'
+curl -s -X PUT $A/admin/shop/questions/<questionId> -H "$K" -H 'Content-Type: application/json' \
+  -d '{"answer":"No — it is pre-shrunk cotton.","question":"Does it shrink after washing?"}' | jq   # → {id, answered, first, told}
+curl -s -X POST $A/admin/shop/questions/<questionId>/reject -H "$K" -H 'Content-Type: application/json' -d '{"note":"phone number"}' | jq
+curl -s -X POST $A/admin/shop/items/tee/questions -H "$K" -H 'Content-Type: application/json' \
+  -d '{"question":"Is it machine washable?","answer":"Yes, cold, inside out."}' | jq   # → {id, created: true}, published at once
+
+# banners: an offer aimed at a department, live for a week
+curl -s -X POST $A/admin/shop/banners -H "$K" -H 'Content-Type: application/json' -d '{
+    "name":"Men 10% off","kind":"offer","title":"10% off all men\u2019s wear","subtitle":"Use the code at checkout",
+    "couponCode":"MEN10","link":"department:men","tone":"accent","departments":["men"],
+    "startsAt":"2026-12-06T00:00:00+05:30","endsAt":"2026-12-13T00:00:00+05:30"}' | jq '.banner | {id, state}'
+curl -s "$A/admin/shop/banners" -H "$K" | jq '{totals, data: [.data[] | {id, kind, state, shown, taps}]}'
+curl -s -X PUT $A/admin/shop/banners/<bannerId> -H "$K" -H 'Content-Type: application/json' -d '{"enabled":false}' | jq '.banner.state'
+
+# the layout and the figures are config
+curl -s -X PUT $A/admin/config -H "$K" -H 'Content-Type: application/json' \
+  -d '{"set":{"productPage.shelfLimit":8,"productPage.bannerSeconds":5},"note":"product page figures"}' > /dev/null
+```
+
+The shelves are rules, not a model, for the same reason as R19: a member can
+be told why a product is there. **Similar** scores every other live item
+(subcategory, shelf, department, price, tags); **more for you** is what sat in
+the same non-cancelled orders, topped up with the department's best sellers;
+**recommended** is R19's picks. The three never share a product, and none
+shows the item itself. **Recently viewed** is the member's own opens from
+`shop_item_views`, so it follows them to a new phone.
+
+A banner patch changes only the fields it sends — `{"enabled":false}` leaves
+the aim, the priority and the tone alone (`bannerPatch` is built from the
+undefaulted shape: zod's `.partial()` keeps `.default()`s, which would have
+reset them). A picture a banner shows cannot be deleted from the library
+(409), and a product deleted for good is pulled out of every banner's
+`items`.
+
+A question is invisible to everybody but its asker until it is answered, so
+nothing a member types reaches the page unread. The first answer sends one
+notification; editing the answer later does not send another.
+
+## Delivery details, review photos, sponsored products (RULES R23–R25 · D-130)
+
+```sh
+# what the product page's "Delivery details" says for an address (default when none is given)
+curl -s "$B/shop/items/tee/delivery" -H "authorization: Bearer <access>" -H "x-vokve-device-id: dev_…" \
+  | jq '{to: .address.postalCode, window, zone, seller, returns, warranty}'
+
+# zones by PIN start (the longest match wins), the seller, and the two lines
+curl -s -X PUT $A/admin/config -H "$K" -H 'Content-Type: application/json' -d '{"set":{
+    "commerce.deliveryZones":[{"name":"Metro cities","pinPrefixes":["11","40","56"],"daysMin":1,"daysMax":3}],
+    "commerce.sellerName":null,"commerce.sellerNote":"Packed and shipped by VOKVE"},"note":"delivery card"}' > /dev/null
+
+# a product's own promises: two extra days to ship, no return, a warranty, the maker
+curl -s -X PUT $A/admin/shop/items/dumbbell-set -H "$K" -H 'Content-Type: application/json' -d '{
+    "handlingDays":2,"returnDays":0,"warranty":{"summary":"1 year warranty","details":"Against making faults."},
+    "manufacturerInfo":{"countryOfOrigin":"India","netQuantity":"1 set"}}' | jq '.item | {handlingDays, returnDays, warranty}'
+
+# a review photo: upload, then name it on the review; the panel publishes it
+curl -s -X POST "$B/shop/items/tee/reviews/photos" -H "authorization: Bearer <access>" -H "x-vokve-device-id: dev_…" \
+  -H 'Content-Type: application/json' -d "{\"contentType\":\"image/jpeg\",\"data\":\"$(base64 -i photo.jpg)\"}" | jq   # → {id, url}
+curl -s "$A/admin/shop/reviews?photos=waiting" -H "$K" | jq '{photosWaiting, data: [.data[] | {id, photos}]}'
+curl -s -X POST $A/admin/shop/reviews/<reviewId>/photos/<photoId> -H "$K" -H 'Content-Type: application/json' \
+  -d '{"status":"approved"}' | jq   # "rejected" deletes the bytes
+
+# an ad: the tee, on the shop front, in lists and on product pages; drawn from the product (no picture)
+curl -s -X POST $A/admin/shop/banners -H "$K" -H 'Content-Type: application/json' -d '{
+    "name":"Tee push","kind":"ad","itemId":"tee","placements":["shop","browse","product"]}' | jq '.banner | {id, state}'
+curl -s "$B/shop/ads?placement=browse&category=clothing" -H "authorization: Bearer <access>" -H "x-vokve-device-id: dev_…" \
+  | jq '{label, every, ads: [.ads[] | {id, link, item: .item.id}]}'
+```
+
+The delivery date is never typed: it is the zone's days (or the shop's)
+plus the product's `handlingDays`, from today — the same rule the
+checkout places the order with. An ad for a product off sale or sold out
+is skipped where it would have shown, and the panel says so on its row.
+A review photo is a `media` row of kind `review`; until the review names
+it, it is "loose" and is swept a day later.
 
 ## A badge by hand, and telling a segment
 

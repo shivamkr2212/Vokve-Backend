@@ -3,7 +3,7 @@ import { logger } from '../lib/logger.js';
 import { SupportFaqModel, SupportGuideSectionModel } from '../modules/account/models.js';
 import { AppReleaseModel } from '../modules/devices/models.js';
 import { AppConfigModel } from '../modules/platform/models.js';
-import { CouponModel, ShopCategoryModel, ShopInventoryModel, ShopItemModel } from '../modules/commerce/models.js';
+import { CouponModel, ShopCategoryModel, ShopDepartmentModel, ShopInventoryModel, ShopItemModel } from '../modules/commerce/models.js';
 import { ExerciseModel, WorkoutTemplateModel } from '../modules/training/models.js';
 import { AchievementDefinitionModel, ChallengeDefinitionModel } from '../modules/challenges/models.js';
 import { ContentTipModel, ReferralPromoModel } from '../modules/content/models.js';
@@ -12,7 +12,8 @@ import { addDays, localDayOf } from '../lib/dates.js';
 import { CONFIG_DEFAULTS } from '../config/defaults.js';
 import { unpinRetiredDefaults } from '../config/retired.js';
 import {
-  ACHIEVEMENTS, APP_RELEASES, CHALLENGES, CONTENT_TIPS, COUPONS, DIET_PLANS, EXERCISES, FOOD_ITEMS, SHOP_CATEGORIES, SHOP_ITEM_DETAILS, SHOP_ITEMS, SHOP_STOCK,
+  ACHIEVEMENTS, APP_RELEASES, CHALLENGES, CONTENT_TIPS, COUPONS, DIET_PLANS, EXERCISES, FOOD_ITEMS, LEGACY_SHELVES, SHOP_CATEGORIES, SHOP_DEPARTMENTS,
+  SHOP_ITEM_DETAILS, SHOP_ITEMS, SHOP_STOCK, seededAlsoIn,
   REFERRAL_PROMOS,
   SUPPORT_FAQS, SUPPORT_GUIDE_SECTIONS, WORKOUT_TEMPLATES,
 } from './data.js';
@@ -55,9 +56,23 @@ export async function seed(now = new Date()): Promise<void> {
   // Only these four, and only the fields the seed owns — a shelf an
   // operator added, and a subcategory they added to one of these, are
   // theirs and are left alone.
-  await Promise.all(SHOP_CATEGORIES.map(async category => {
-    const { subcategories, ...shelf } = category;
-    await ShopCategoryModel.updateOne({ _id: shelf._id }, { $set: shelf }, { upsert: true });
+  // The departments before the shelves that hang under them (D-127) —
+  // created once and the operator's from then on, since a re-seed runs on
+  // every deploy and a renamed or retired department must stay that way.
+  await Promise.all(SHOP_DEPARTMENTS.map(department =>
+    ShopDepartmentModel.updateOne({ _id: department._id }, { $setOnInsert: department }, { upsert: true })));
+  await Promise.all(SHOP_CATEGORIES.map(async (category, index) => {
+    const { subcategories, department, ...shelf } = category;
+    if (index < LEGACY_SHELVES) {
+      // The four the shop opened with keep their old contract: the seed's
+      // label, icon and order. Their department is only set while they have
+      // none, so moving one under Men in the panel survives the next deploy.
+      await ShopCategoryModel.updateOne({ _id: shelf._id }, { $set: shelf }, { upsert: true });
+      await ShopCategoryModel.updateOne({ _id: shelf._id, department: null }, { $set: { department } });
+    } else {
+      // The standard tree's shelves are the operator's once they exist.
+      await ShopCategoryModel.updateOne({ _id: shelf._id }, { $setOnInsert: { ...shelf, department } }, { upsert: true });
+    }
     const row = await ShopCategoryModel.findById(shelf._id, { subcategories: 1 }).lean();
     const listed = new Set((row?.subcategories ?? []).map(sub => sub.name));
     const extra = subcategories.filter(name => !listed.has(name));
@@ -68,10 +83,19 @@ export async function seed(now = new Date()): Promise<void> {
       );
     }
   }));
-  await Promise.all(SHOP_ITEMS.map(({ popularity, ...i }) => {
+  await Promise.all(SHOP_ITEMS.map(async ({ popularity, ...i }) => {
     const details = { ribbon: null, colors: [], highlights: [], features: [], specs: [], ...SHOP_ITEM_DETAILS[i._id] };
     // `paymentMode: null` first, so dropping an item's own mode from the seed puts it back on the shop's.
-    return ShopItemModel.updateOne({ _id: i._id }, { $set: { paymentMode: null, ...i, ...details }, $setOnInsert: { popularity } }, { upsert: true });
+    // The other places it is listed (D-127) are written once — on a new row,
+    // or on one from before placements existed — and are the operator's
+    // after that, like stock.
+    const alsoIn = seededAlsoIn(i._id);
+    await ShopItemModel.updateOne(
+      { _id: i._id },
+      { $set: { paymentMode: null, ...i, ...details }, $setOnInsert: { popularity, alsoIn } },
+      { upsert: true },
+    );
+    await ShopItemModel.updateOne({ _id: i._id, alsoIn: { $exists: false } }, { $set: { alsoIn } });
   }));
   // Stock is only ever *created* by the seed: a re-seed must not undo sales.
   await Promise.all(SHOP_STOCK.map(s => ShopInventoryModel.updateOne({ _id: s._id }, { $setOnInsert: s }, { upsert: true })));

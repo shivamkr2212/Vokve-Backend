@@ -161,6 +161,10 @@ export function createApp() {
   // record a minute fills a few megabytes. The ceiling stays under what one
   // stored snapshot document can hold.
   app.use('/v1/activity/ingest', requireAuth, express.json({ limit: '12mb' }));
+  // A review photo (D-130) is sent the way an avatar is, base64, up to ⚙
+  // `productPage.reviewPhotoMaxKb` (5 MB at most) — a third more once
+  // encoded. The route itself still holds it to the configured size.
+  app.use(/^\/v1\/shop\/items\/[^/]+\/reviews\/photos\/?$/, requireAuth, express.json({ limit: '8mb' }));
   app.use(express.json({ limit: '1mb' }));
 
 app.get("/", (req, res) => {
