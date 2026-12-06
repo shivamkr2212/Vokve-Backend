@@ -86,11 +86,15 @@ export function countingWindow(
 /**
  * A snapshot as if the phone had counted only inside `window`:
  *
- * - **The phone's own count** is the steps it timed in minutes inside the
- *   window. Steps it could not place are left out with the rest — recovered
- *   in one go, or parked untimed in the minute they arrived, which is where
- *   the backlog the counter hands over when it starts again lands, however
- *   long before the sign-in it was walked.
+ * - **The phone's own count** is the steps it placed in minutes inside the
+ *   window. Steps recovered in one go are left out with the rest. Steps
+ *   parked untimed in the minute they arrived — a lump after a silence: the
+ *   backlog the counter hands over when it starts again, or a batch the
+ *   sensor hub held with the screen off — are kept only when the phone's
+ *   previous minute with steps is in the same stretch of the window
+ *   (D-134): a lump is everything since the sample before it, so then all
+ *   of it was walked signed in. One whose previous minute is before the
+ *   sign-in may hold steps from any time before it, and is left out.
  * - **Each Health Connect app** keeps the share of its records inside the
  *   window, by their own times; without records, the share of its hours;
  *   without either, nothing — it cannot be told apart.
@@ -108,16 +112,45 @@ export function cutToWindow(
   /** How much of a span lies inside the window, 0–1; an instant is in or out. */
   const share = (from: number, to: number) => (to > from ? overlap(from, to) / (to - from) : inside(from) ? 1 : 0);
 
+  /** The stretch of the window an instant is in, or -1. */
+  const stretchOf = (at: number) => window.findIndex(([from, to]) => at >= from && at < to);
+  // Every minute the phone put steps in, oldest first: what says when the
+  // sample before an untimed lump came.
+  const withSteps = (snapshot.minutes ?? [])
+    .filter(minute => minute.steps + minute.untimedSteps > 0)
+    .map(minute => minute.minuteStart)
+    .sort((a, b) => a - b);
+  /**
+   * Whether a minute's untimed steps were all walked signed in: the minute
+   * with steps before it — where the sample the lump is measured from fell,
+   * or later — is in the same stretch of the window as the lump itself. A
+   * lump only ever follows a silence of over a minute, so that minute is
+   * always an earlier one.
+   */
+  const untimedInside = (minuteStart: number) => {
+    let before: number | undefined;
+    for (const start of withSteps) {
+      if (start >= minuteStart) break;
+      before = start;
+    }
+    return before !== undefined && stretchOf(before) === stretchOf(minuteStart);
+  };
+
   const minutes = snapshot.minutes
     ?.filter(minute => inside(minute.minuteStart))
-    .map(minute => ({
-      ...minute,
-      untimedSteps: 0,
-      chargingSteps: Math.min(minute.chargingSteps, minute.steps),
-      stillSteps: Math.min(minute.stillSteps, minute.steps),
-      vehicleSteps: Math.min(minute.vehicleSteps, minute.steps),
-    }));
-  const deviceSteps = (minutes ?? []).reduce((sum, minute) => sum + minute.steps, 0);
+    .map(minute => {
+      const untimedSteps = minute.untimedSteps > 0 && untimedInside(minute.minuteStart) ? minute.untimedSteps : 0;
+      // The tags cover both kinds of step; what is left out takes its share.
+      const kept = minute.steps + untimedSteps;
+      return {
+        ...minute,
+        untimedSteps,
+        chargingSteps: Math.min(minute.chargingSteps, kept),
+        stillSteps: Math.min(minute.stillSteps, kept),
+        vehicleSteps: Math.min(minute.vehicleSteps, kept),
+      };
+    });
+  const deviceSteps = (minutes ?? []).reduce((sum, minute) => sum + minute.steps + minute.untimedSteps, 0);
   const suspectSteps =
     snapshot.deviceSteps > 0 ? Math.min(deviceSteps, Math.round((snapshot.suspectSteps * deviceSteps) / snapshot.deviceSteps)) : 0;
 

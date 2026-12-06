@@ -143,6 +143,15 @@ export const dailyActivitySchema = z.object({
   workoutsCompleted: z.number().int().nonnegative().default(0),
   source: activitySourceSchema.nullable().default(null),
   verified: z.boolean().default(false),
+  /**
+   * Of `steps`, what the server holds from the phone that asked (D-134):
+   * the rest is the user's other phones'. The phone shows the rest on top
+   * of its own live count, so this is measured, never guessed from what the
+   * phone thinks it sent. 0 when that phone sent nothing for the day; null
+   * when the day keeps no per-phone record, and absent from a server that
+   * does not say, or an answer no phone asked for (`/activity/range`).
+   */
+  ownSteps: z.number().int().nonnegative().nullable().optional(),
 });
 export type DailyActivity = z.infer<typeof dailyActivitySchema>;
 

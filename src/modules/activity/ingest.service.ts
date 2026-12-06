@@ -217,7 +217,7 @@ export async function ingestSnapshot(ctx: IngestContext, body: IngestBody, now =
   // whether the phone is reporting, not whether the member walked.
   await stampStepSync(ctx.userId, now);
 
-  const result = await rollupDay(ctx.userId, localDay, now);
+  const result = await rollupDay(ctx.userId, localDay, now, ctx.deviceId);
   const response: IngestResponse = { ...result, duplicate: false };
   await StepUploadModel.updateOne({ _id: uploadId }, { $set: { response } });
   return response;

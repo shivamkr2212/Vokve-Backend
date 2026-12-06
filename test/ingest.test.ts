@@ -318,6 +318,39 @@ describe('step ingest: the fraud layers (RULES A14–A20, shadow mode)', () => {
     expect(hours.body.points[15].steps).toBe(72);
   });
 
+  it("tells each phone its own share of the day, so neither guesses what the other added (D-134)", async () => {
+    const first = await attested();
+    const other = await secondPhone(first);
+
+    const morning = await post(first.session, await snapshotFor(first.session, first.key, { deviceSteps: 629, perMinute: 37, walkingMinutes: 17 }));
+    expect(morning.body.day).toMatchObject({ steps: 629, ownSteps: 629 });
+    // The other phone has sent nothing yet: all of the day is another phone's.
+    const before = await request(app).get(`/v1/activity/day?date=${today()}`).set(authed(other.session));
+    expect(before.body).toMatchObject({ steps: 629, ownSteps: 0 });
+
+    const afternoon = await post(other.session, await snapshotFor(other.session, other.key, {
+      deviceSteps: 72, perMinute: 72, walkingMinutes: 1, walkStartHour: 15,
+    }));
+    expect(afternoon.body.day).toMatchObject({ steps: 701, ownSteps: 72 });
+
+    const week = (await request(app).get('/v1/activity/weekly').set(authed(first.session))).body;
+    expect(week.at(-1)).toMatchObject({ date: today(), steps: 701, ownSteps: 629 });
+    expect(week[0]).toMatchObject({ steps: 0, ownSteps: 0 });
+    expect((await request(app).get('/v1/activity/today').set(authed(other.session))).body.ownSteps).toBe(72);
+
+    // A range is no one phone's answer.
+    const range = await request(app).get(`/v1/activity/range?from=${today()}&to=${today()}&granularity=day`).set(authed(first.session));
+    expect(range.status).toBe(200);
+    expect(JSON.stringify(range.body)).not.toContain('ownSteps');
+  });
+
+  it('a day with no per-phone record says so, and the phone keeps its own reckoning', async () => {
+    const { session } = await attested();
+    await request(app).post('/v1/dev/steps').set(authed(session)).send({ steps: 4000, date: today() });
+    const res = await request(app).get(`/v1/activity/day?date=${today()}`).set(authed(session));
+    expect(res.body).toMatchObject({ steps: 4000, ownSteps: null });
+  });
+
   it('a phone that does not verify adds to what the day shows, never to what it verifies', async () => {
     const first = await attested();
     const other = await secondPhone(first);

@@ -18,11 +18,11 @@ export const activityRouter = Router();
 activityRouter.use(['/activity', '/dev'], requireAuth, requireDevice);
 
 activityRouter.get('/activity/today', async (req, res) => {
-  res.json(await getDay(req.ctx.userId!, localDayOf(new Date(), req.ctx.timezone)));
+  res.json(await getDay(req.ctx.userId!, localDayOf(new Date(), req.ctx.timezone), req.ctx.deviceId));
 });
 
 activityRouter.get('/activity/weekly', async (req, res) => {
-  res.json(await getWeek(req.ctx.userId!, req.ctx.timezone));
+  res.json(await getWeek(req.ctx.userId!, req.ctx.timezone, req.ctx.deviceId));
 });
 
 const isoDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
@@ -39,7 +39,7 @@ activityRouter.get('/activity/goal', async (req, res) => {
 
 /** Any one day, as `/activity/today` answers for today. */
 activityRouter.get('/activity/day', validate('query', z.object({ date: isoDate })), async (req, res) => {
-  res.json(await getDay(req.ctx.userId!, (req.query as unknown as { date: string }).date));
+  res.json(await getDay(req.ctx.userId!, (req.query as unknown as { date: string }).date, req.ctx.deviceId));
 });
 
 /** A period's steps at one grain (BACKEND §6.3). */

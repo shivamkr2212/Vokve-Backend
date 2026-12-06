@@ -53,7 +53,11 @@ export interface RollupResult {
   streakEarned: boolean;
 }
 
-export async function rollupDay(userId: string, localDay: string, now = new Date()): Promise<RollupResult> {
+/**
+ * `askedBy`: the phone whose upload this is, told its own share of the day
+ * in the answer (D-134).
+ */
+export async function rollupDay(userId: string, localDay: string, now = new Date(), askedBy?: string): Promise<RollupResult> {
   const config = await getConfig();
   const [user, deviceDays, history] = await Promise.all([
     UserModel.findById(userId, { heightCm: 1, weightKg: 1, trust: 1 }).lean(),
@@ -61,7 +65,7 @@ export async function rollupDay(userId: string, localDay: string, now = new Date
     ActivityDailyModel.find({ userId, localDay: { $lt: localDay } }, { localDay: 1, pedometerSteps: 1 })
       .sort({ localDay: -1 }).limit(7).lean(),
   ]);
-  if (deviceDays.length === 0) return { day: await getDay(userId, localDay), coinsHeld: 0, releaseAfter: null, streakEarned: false };
+  if (deviceDays.length === 0) return { day: await getDay(userId, localDay, askedBy), coinsHeld: 0, releaseAfter: null, streakEarned: false };
 
   // An operator's override (D-88): a phone whose day was rejected by hand is
   // not evidence any more. Refusing every phone of a day is refused where
@@ -285,7 +289,7 @@ export async function rollupDay(userId: string, localDay: string, now = new Date
   await evaluateChallenges(userId, localDay, zone, now).catch(err => logger.warn({ err, userId, localDay }, 'challenges.evaluate_failed'));
   await refreshLeaderboardScore(userId, localDay, now).catch(err => logger.warn({ err, userId, localDay }, 'leaderboard.refresh_failed'));
 
-  return { day: await getDay(userId, localDay), coinsHeld, releaseAfter: releaseAfter?.toISOString() ?? null, streakEarned };
+  return { day: await getDay(userId, localDay, askedBy), coinsHeld, releaseAfter: releaseAfter?.toISOString() ?? null, streakEarned };
 }
 
 /**

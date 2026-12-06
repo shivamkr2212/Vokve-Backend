@@ -145,6 +145,35 @@ describe('counting from sign-in (D-56): the part of a day that counts', () => {
     expect(cut.leftOut).toBe(3300);
   });
 
+  it('keeps a lump that followed a walk already signed in: all of it came after (D-134)', () => {
+    // A Tecno with the screen off, signed in at 17:21: 75 steps at 17:39,
+    // then 78 s of silence and 95 at once at 17:41, then 95 + 61 timed.
+    const payload = snapshotPayload({ date: DAY, nonce: 'n', deviceSteps: 326, walkingMinutes: 0 });
+    const minute = (time: string, steps: number, untimedSteps = 0) => ({
+      minuteStart: at(DAY, time), steps, untimedSteps, chargingSteps: 0, stillSteps: 0, vehicleSteps: 0,
+    });
+    payload.minutes = [minute('17:39', 75), minute('17:41', 95, 95), minute('17:42', 61)];
+
+    const signedIn = cutToWindow(signedSnapshotSchema.parse(payload), [[at(DAY, '17:21'), at('2026-10-02', '00:00')]]);
+    expect(signedIn.snapshot.deviceSteps).toBe(326);
+    expect(signedIn.leftOut).toBe(0);
+
+    // The same lump with nothing before it since the sign-in may be any
+    // backlog: left out, as before.
+    const first = cutToWindow(signedSnapshotSchema.parse(payload), [[at(DAY, '17:40'), at('2026-10-02', '00:00')]]);
+    expect(first.snapshot.deviceSteps).toBe(156);
+    expect(first.leftOut).toBe(170);
+
+    // And with a sign-out between the walk before it and the lump, the lump
+    // may hold steps from the signed-out stretch.
+    const apart = cutToWindow(signedSnapshotSchema.parse(payload), [
+      [at(DAY, '17:21'), at(DAY, '17:40')],
+      [at(DAY, '17:41'), at('2026-10-02', '00:00')],
+    ]);
+    expect(apart.snapshot.deviceSteps).toBe(231);
+    expect(apart.snapshot.minutes?.reduce((sum, m) => sum + m.untimedSteps, 0)).toBe(0);
+  });
+
   it('does not count a vehicle gate\u2019s steps as steps the sign-in took away (A29)', () => {
     // The counter reported 2,600: 1,000 walked before the sign-in, 500 after,
     // and 1,100 the phone held back as a bus shaking it. The gated share is
