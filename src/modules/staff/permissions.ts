@@ -542,6 +542,7 @@ export const ROUTE_PERMISSIONS: Record<string, RouteRule> = {
   'GET /admin/steps/phones': 'config.view',
   'GET /admin/activity/shadow': 'economy.view',
   'GET /admin/releases': 'releases.view',
+  'GET /admin/ota': 'releases.view',
   'POST /admin/releases': 'releases.edit',
   'PUT /admin/app/update-policy': 'releases.edit',
   'GET /admin/maintenance': 'maintenance.view',

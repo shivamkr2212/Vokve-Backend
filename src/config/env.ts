@@ -101,6 +101,11 @@ const envSchema = z.object({
   /** The older single-variable form: the JSON itself, or a path to the file. */
   FIREBASE_SERVICE_ACCOUNT: z.string().optional(),
   /**
+   * The bucket Hot Updater keeps bundles in (D-131), for the panel's OTA
+   * page. Unset means the project's default, `<project>.firebasestorage.app`.
+   */
+  HOT_UPDATER_STORAGE_BUCKET: z.string().optional(),
+  /**
    * Play Integrity: a service account allowed to call `decodeIntegrityToken`
    * for the app. Absent means tokens the app sends are recorded as
    * unverifiable — nothing is decoded.

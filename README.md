@@ -1326,6 +1326,25 @@ is skipped where it would have shown, and the panel says so on its row.
 A review photo is a `media` row of kind `review`; until the review names
 it, it is "loose" and is swept a day later.
 
+## How each over-the-air update went (RULES DV16 · D-131)
+
+```sh
+# releases, what phones reported about each, and the members still behind
+curl -s "$A/admin/ota?days=7" -H "$K" | jq '{configured, problem,
+  platforms: [.platforms[] | {platform, latest: .latest.message, installs, onLatest, onOlder, onBuiltIn}],
+  releases: [.releases[] | {platform, message, downloads, applies, running, failedLaunches, latest}],
+  behind: .members.behind}'
+
+# every install seen in the window, not only those behind
+curl -s "$A/admin/ota?days=30&show=all" -H "$K" | jq '.members.rows[] | {name, platform, model, bundleId, onLatest}'
+```
+
+The figures per release are Hot Updater's own, read with its server
+library on the `FIREBASE_*` service account (it needs Firestore read, which
+the Firebase Admin SDK account has). The members come from this server's
+device rows. Nothing here sends or stops an update: that stays
+`npx hot-updater deploy` / `bundle disable`.
+
 ## A badge by hand, and telling a segment
 
 ```sh

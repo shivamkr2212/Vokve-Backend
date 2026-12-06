@@ -12,6 +12,7 @@ import {
   setUpdatePolicy,
   updatePolicyBody,
 } from './releases.service.js';
+import { otaQuery, otaReport, type OtaQuery } from './ota.service.js';
 import { analyticsOverview, recentSignups } from './analytics.service.js';
 import {
   fleetTrailEvents,
@@ -1432,6 +1433,15 @@ adminUsersRouter.post('/admin/users/:userId/sync-nudge', validate('body', nudgeB
 });
 
 // ─── Releases and the update wall (RULES DV12) ─────────────────────────────
+
+/**
+ * How each over-the-air update went (D-131): Hot Updater's downloads,
+ * applies, failures and crash rollbacks per release, and the members still
+ * behind. Read-only — shipping an update stays `hot-updater deploy`.
+ */
+adminUsersRouter.get('/admin/ota', validate('query', otaQuery), async (req, res) => {
+  res.json(await otaReport(req.query as unknown as OtaQuery));
+});
 
 /** Every known build with its status, the minimum in force, and which builds it refuses. */
 adminUsersRouter.get('/admin/releases', validate('query', releaseQuery), async (req, res) => {
