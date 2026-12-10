@@ -30,6 +30,10 @@ export const RETIRED_DEFAULTS: Record<string, readonly unknown[]> = {
   // the default and retired the red. A seeded copy would keep telling every
   // phone to switch to red.
   'app.icon.base': ['redfield'],
+  // The non-walk share that refused a whole day (A16 before D-139). Nothing
+  // reads it any more — a bad motion sample costs its own minutes now — so
+  // the seeded copy is only clutter in the document.
+  'activity.thresholds.motion.nonWalkHardShare': [0.4],
 };
 
 /** A domain no current default uses: a stored value still naming it is worth a line in the report. */

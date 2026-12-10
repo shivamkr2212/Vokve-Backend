@@ -894,14 +894,44 @@ export const CONFIG_DEFAULTS = {
       /** A15: external ÷ phone outside min–max flags; above `hard` the external count is not trusted. */
       pedometerRatio: { min: 0.7, max: 1.3, hard: 2.0 },
       /**
-       * A16: dominant frequency bands, Hz, and the non-walk share that
-       * rejects a day. `absentScore` is what the layer is worth when the
-       * server asked for motion sampling and the snapshot carries none:
-       * without it, switching the sampling off dropped the layer out of the
-       * mean, which scored *better* than an honest phone with a few shaken
-       * windows in it.
+       * A16: how a motion sample is read, and what a bad one costs (D-139).
+       *
+       * - Dominant frequency bands, Hz: walking, shaking, still.
+       * - `strideMinVariance`: a phone on one leg (a trouser pocket) feels
+       *   each stride rather than each step, so a real walk can beat at
+       *   half the walking band (0.6–1.2 Hz). With at least this much
+       *   movement ((m/s²)²) behind it, that is walking; a phone that is
+       *   really still sits near 0.
+       * - `minWindowSteps`: a sample with fewer steps in it says nothing
+       *   about how the phone moved (it was picked up, or a walk ended), so
+       *   it is not read at all.
+       * - A shaken or still sample costs **the minutes around it**, not the
+       *   day (Sweatcoin's way): the steps of the sampling interval it stood
+       *   for are left out and the rest verifies. A shaken one also sends
+       *   the day to a person (A27) before its coins are paid.
+       * - The whole day is refused only on strong evidence: at least
+       *   `shakeHardShare` of at least `hardMinWindows` samples shaken, or
+       *   shaken samples on `shakeRepeatDays` of the last 7 days that no
+       *   reviewer dismissed.
+       *
+       * `absentScore` is what the layer is worth when the server asked for
+       * motion sampling and the snapshot carries none: without it, switching
+       * the sampling off dropped the layer out of the mean, which scored
+       * *better* than an honest phone with a few shaken windows in it.
        */
-      motion: { walkMinHz: 1.2, walkMaxHz: 2.8, shakeMinHz: 3, shakeMinVariance: 15, stillMaxHz: 1, nonWalkHardShare: 0.4, absentScore: 40 },
+      motion: {
+        walkMinHz: 1.2,
+        walkMaxHz: 2.8,
+        shakeMinHz: 3,
+        shakeMinVariance: 15,
+        stillMaxHz: 1,
+        strideMinVariance: 4,
+        minWindowSteps: 3,
+        shakeHardShare: 0.5,
+        hardMinWindows: 4,
+        shakeRepeatDays: 3,
+        absentScore: 40,
+      },
       /** A17: share of steps between 01:00 and 05:00 local. */
       nightShare: 0.2,
       /** A17: steps within 24 h of a device's first registration that read as farming. */

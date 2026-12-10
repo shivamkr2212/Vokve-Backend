@@ -16,6 +16,8 @@ import {
 import { DeviceModel } from '../src/modules/devices/models.js';
 import { CoinBalanceModel, CoinHoldModel, CoinLedgerModel } from '../src/modules/economy/models.js';
 import { releaseDueHolds } from '../src/modules/economy/holds.service.js';
+import { resummariseDeviceDay } from '../src/modules/activity/ingest.service.js';
+import { dismissFlag, rescoreDay } from '../src/modules/admin/fraud.service.js';
 import { FraudFlagModel } from '../src/modules/integrity/models.js';
 import { setTrustedAttestationRoots } from '../src/modules/integrity/service.js';
 import { AppConfigModel, AuditLogModel } from '../src/modules/platform/models.js';
@@ -257,18 +259,100 @@ describe('step ingest: the fraud layers (RULES A14–A20, shadow mode)', () => {
       .toMatchObject({ layer: 'L3', details: { hard: true } });
   });
 
-  it('a shaken phone and an emulator are hard rejects', async () => {
+  it('a phone shaken through most of the day and an emulator are hard rejects', async () => {
     const shaken = await attested();
+    const shake = { hz: 4.2, variance: 30, steps: 200 };
     const shakeBody = await snapshotFor(shaken.session, shaken.key, {
-      deviceSteps: 8000, windows: [{ hz: 4.2, variance: 30, steps: 200 }, { hz: 4.5, variance: 28, steps: 210 }, { hz: 1.9, variance: 4, steps: 170 }],
+      deviceSteps: 8000, windows: [shake, { hz: 4.5, variance: 28, steps: 210 }, shake, shake, { hz: 1.9, variance: 4, steps: 170 }],
     });
     const shakeRes = await post(shaken.session, shakeBody);
     expect(shakeRes.body.day).toMatchObject({ verified: false, verifiedSteps: 0 });
-    expect((await ActivityDailyModel.findById(`${shaken.session.userId}:${shakeBody.date}`).lean())?.hardRejects).toContain('motion_non_walk');
+    expect((await ActivityDailyModel.findById(`${shaken.session.userId}:${shakeBody.date}`).lean())?.hardRejects).toEqual(['motion_shaken']);
 
     const emulator = await attested();
     const emuBody = await snapshotFor(emulator.session, emulator.key, { deviceSteps: 8000, emulator: true });
     expect((await post(emulator.session, emuBody)).body.day.verified).toBe(false);
+  });
+
+  // D-139: the owner's member whose evening walks (phone in a trouser pocket)
+  // read as "still" and cost them the whole day.
+  const walk = { hz: 1.9, variance: 6, steps: 19 };
+  const pocket = { hz: 0.9, variance: 12, steps: 18 };
+  const lying = { hz: 0.4, variance: 0.2, steps: 20 };
+  const picked = { hz: 0, variance: 0, steps: 1 };
+  const shaken = { hz: 4.2, variance: 30, steps: 60 };
+
+  it('a walk felt once per stride is walking, and a step or two says nothing', async () => {
+    const { session, key } = await attested();
+    const body = await snapshotFor(session, key, { deviceSteps: 8000, windows: [walk, pocket, pocket, picked, pocket, walk] });
+    const res = await post(session, body);
+    expect(res.body.day).toMatchObject({ verified: true, verifiedSteps: 8000 });
+    const daily = await ActivityDailyModel.findById(`${session.userId}:${body.date}`).lean();
+    expect(daily).toMatchObject({ hardRejects: [], layers: { L4: 100 } });
+    expect(await MotionWindowModel.countDocuments({ userId: session.userId, class: 'walk' })).toBe(5);
+    expect(await MotionWindowModel.countDocuments({ userId: session.userId, class: 'idle' })).toBe(1);
+  });
+
+  it('a phone counting while it lay still costs those minutes, not the day', async () => {
+    const { session, key } = await attested();
+    // Half the samples still: the whole day used to be refused for it. The
+    // two cost the minutes 2½ either side of them — 09:02 to 09:12 — and
+    // the rest of the walk stands.
+    const body = await snapshotFor(session, key, { deviceSteps: 8000, windows: [walk, lying, lying, walk] });
+    const res = await post(session, body);
+    expect(res.body.day).toMatchObject({ steps: 8000, verified: true, verifiedSteps: 6900 });
+    const daily = await ActivityDailyModel.findById(`${session.userId}:${body.date}`).lean();
+    expect(daily?.hardRejects).toEqual([]);
+    expect((daily?.breakdown as { devices: { motionCut: unknown }[] }).devices[0].motionCut).toEqual({ steps: 1100, shake: 0, still: 2, minutes: 11 });
+    expect(await FraudFlagModel.findOne({ userId: session.userId, kind: 'motion_cut' }).lean()).toMatchObject({ severity: 'info' });
+
+    const report = (await request(app).get(`/v1/activity/sources?date=${body.date}`).set(authed(session))).body;
+    expect(report.explanation).toContain('1,100 steps from moments when the phone was counting while it lay still are left out.');
+  });
+
+  it('shaken on three days of the week is refused; a day a reviewer cleared does not count', async () => {
+    const { session, key } = await attested();
+    // Signed in on the phone since before the first of the three (D-56).
+    await DeviceModel.updateOne({ _id: session.deviceId }, { $set: { counting: [{ from: new Date(Date.now() - 8 * 86_400_000), to: null }] } });
+    const windows = [walk, walk, shaken, walk, walk];
+    for (const back of [2, 1]) {
+      const res = await post(session, await snapshotFor(session, key, { date: addDays(today(), -back), deviceSteps: 6000, windows }));
+      expect(res.body.day).toMatchObject({ verified: true, verifiedSteps: 5400 });
+    }
+    const cleared = await FraudFlagModel.findOne({ userId: session.userId, localDay: addDays(today(), -2), kind: 'shake_windows' }).lean();
+    expect(cleared).toMatchObject({ severity: 'soft', status: 'open' });
+
+    const third = await post(session, await snapshotFor(session, key, { deviceSteps: 6000, windows }));
+    expect(third.body.day).toMatchObject({ verified: false, verifiedSteps: 0 });
+    expect((await ActivityDailyModel.findById(`${session.userId}:${today()}`).lean())?.hardRejects).toEqual(['shake_repeated']);
+
+    await dismissFlag('test-admin', cleared!._id, 'honest: running with the phone in hand');
+    const again = await post(session, await snapshotFor(session, key, { deviceSteps: 6100, windows }));
+    expect(again.body.day).toMatchObject({ verified: true });
+  });
+
+  it('builds a stored day again from its raw snapshot, and the re-score lets it stand', async () => {
+    const { session, key } = await attested();
+    const body = await snapshotFor(session, key, { deviceSteps: 8000, windows: [walk, pocket, pocket, pocket, walk] });
+    await post(session, body);
+    // The day as it was stored before D-139: no samples kept, and the pocket
+    // walk counted as still, so the old rule refused it.
+    const id = `${session.deviceId}:${body.date}`;
+    await DeviceDayModel.updateOne({ _id: id }, {
+      $unset: { 'evidence.motion.samples': 1 },
+      $set: { 'evidence.motion.walk': 2, 'evidence.motion.still': 3 },
+    });
+    await MotionWindowModel.updateMany({ userId: session.userId, dominantFrequencyHz: 0.9 }, { $set: { class: 'still' } });
+
+    const dry = await resummariseDeviceDay(session.deviceId, body.date, false);
+    expect(dry).toMatchObject({ before: { still: 3 }, after: { walk: 5, still: 0 }, windowsReclassified: 3 });
+    expect((await DeviceDayModel.findById(id).lean())?.evidence).not.toHaveProperty('motion.samples');
+
+    await resummariseDeviceDay(session.deviceId, body.date, true);
+    expect((await DeviceDayModel.findById(id).lean())?.evidence).toHaveProperty('motion.samples');
+    expect(await MotionWindowModel.countDocuments({ userId: session.userId, class: 'still' })).toBe(0);
+    const scored = await rescoreDay('test-admin', session.userId, body.date);
+    expect(scored.after).toMatchObject({ verified: true, verifiedSteps: 8000, hardRejects: [] });
   });
 
   /** A second phone on the same account, attested. */
@@ -433,6 +517,37 @@ describe('step coins (Phase 2: off; RULES E15)', () => {
     expect(await CoinHoldModel.findOne({ userId: session.userId }).lean()).toMatchObject({ status: 'voided', reason: 'day_unverified' });
     expect(await CoinLedgerModel.countDocuments({ userId: session.userId, source: 'steps' })).toBe(0);
     expect((await CoinBalanceModel.findById(session.userId).lean())?.pendingMc).toBe(0);
+  });
+});
+
+describe('step coins: a shaken sample sends the day to a person (D-139, RULES A27)', () => {
+  const walk = { hz: 1.9, variance: 6, steps: 19 };
+  const windows = [walk, walk, { hz: 4.2, variance: 30, steps: 60 }, walk, walk];
+
+  it('out of shadow mode the hold waits until the flag is dismissed, then is paid', async () => {
+    await setConfig('coins', { steps: { enabled: true } });
+    await setConfig('trust', { shadow: false });
+    const { session, key } = await attested();
+    const res = await post(session, await snapshotFor(session, key, { deviceSteps: 8000, windows }));
+    // The shaken sample's six minutes are out; the rest is held as usual.
+    expect(res.body.day).toMatchObject({ verified: true, verifiedSteps: 7400 });
+    expect(res.body.coinsHeld).toBeGreaterThan(0);
+
+    const waiting = await releaseDueHolds(new Date(Date.now() + 73 * 3_600_000));
+    expect(waiting).toMatchObject({ released: 0, voided: 0, awaitingReview: 1 });
+
+    const flag = await FraudFlagModel.findOne({ userId: session.userId, kind: 'shake_windows' }).lean();
+    await dismissFlag('test-admin', flag!._id);
+    const paid = await releaseDueHolds(new Date(Date.now() + 74 * 3_600_000));
+    expect(paid).toMatchObject({ released: 1, awaitingReview: 0 });
+  });
+
+  it('in shadow mode the hold is paid, and the wait it would have had is counted', async () => {
+    await setConfig('coins', { steps: { enabled: true } });
+    const { session, key } = await attested();
+    await post(session, await snapshotFor(session, key, { deviceSteps: 8000, windows }));
+    const result = await releaseDueHolds(new Date(Date.now() + 73 * 3_600_000));
+    expect(result).toMatchObject({ released: 1, awaitingReview: 0, wouldAwaitReview: 1 });
   });
 });
 

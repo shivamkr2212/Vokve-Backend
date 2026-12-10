@@ -6,7 +6,9 @@ import { addDays, isValidTimeZone, localDayOf } from '../../lib/dates.js';
 import { ApiError, Errors } from '../../lib/errors.js';
 import { newId } from '../../lib/ids.js';
 import { sha256Hex, verifyEcdsaSha256 } from '../../lib/signatures.js';
+import type { AppConfig } from '../../config/defaults.js';
 import { DeviceModel } from '../devices/models.js';
+import { UserModel } from '../identity/models.js';
 import { stampStepSync } from '../economy/wallet.service.js';
 import { needsFreshVerdict, playIntegrityProjectNumber, recordPlayIntegrity } from '../integrity/service.js';
 import { AuditLogModel } from '../platform/models.js';
@@ -20,7 +22,7 @@ import {
 } from './models.js';
 import { rollupDay, type DeviceProof } from './rollup.service.js';
 import { countingWindow, cutToWindow, type CountingPeriod } from './counting.js';
-import { classifyWindow, signedSnapshotSchema, summarise, type SignedSnapshot } from './snapshot.js';
+import { classifyWindow, signedSnapshotSchema, summarise, type DeviceDayEvidence, type SignedSnapshot } from './snapshot.js';
 
 /**
  * `POST /activity/ingest` (BACKEND §7.3): one day of steps, signed on the
@@ -307,12 +309,7 @@ async function storeEvidence(ctx: IngestContext, parsed: SignedSnapshot, stored:
     return;
   }
 
-  // Only the steps taken while the account was signed in on this phone are
-  // its own (D-56): the day is cut to that time before it is judged.
-  const window = countingWindow(stored.counting, stored.localDay, stored.zone, stored.installedAt);
-  const cut = window ? cutToWindow(parsed, window) : null;
-  const evidence = summarise(cut?.snapshot ?? parsed, config.activity);
-  if (window && cut) evidence.counting = { window, leftOut: cut.leftOut };
+  const evidence = evidenceOf(parsed, stored, config);
 
   await DeviceDayModel.updateOne(
     { _id: dayId },
@@ -348,6 +345,105 @@ async function storeEvidence(ctx: IngestContext, parsed: SignedSnapshot, stored:
     },
     { upsert: true },
   );
+}
+
+/**
+ * A device-day's evidence from its snapshot. Only the steps taken while the
+ * account was signed in on this phone are its own (D-56): the day is cut to
+ * that time before it is judged.
+ */
+function evidenceOf(
+  parsed: SignedSnapshot,
+  stored: Pick<Stored, 'counting' | 'localDay' | 'zone' | 'installedAt'>,
+  config: AppConfig,
+): DeviceDayEvidence {
+  const window = countingWindow(stored.counting, stored.localDay, stored.zone, stored.installedAt);
+  const cut = window ? cutToWindow(parsed, window) : null;
+  const evidence = summarise(cut?.snapshot ?? parsed, config.activity);
+  if (window && cut) evidence.counting = { window, leftOut: cut.leftOut };
+  return evidence;
+}
+
+export interface Resummarised {
+  deviceId: string;
+  localDay: string;
+  /** The motion as the stored evidence had it, and as it reads now. */
+  before: DeviceDayEvidence['motion'];
+  after: DeviceDayEvidence['motion'];
+  /** Stored windows whose class changed under the thresholds now. */
+  windowsReclassified: number;
+}
+
+/**
+ * Builds a device-day's evidence again from the raw snapshot kept for it
+ * (⚙ `activity.rawSnapshotRetentionDays`), under the thresholds and the
+ * summary standing now — what a change to how evidence is *read* needs
+ * before a stored day can be scored by it (D-139: the motion samples were
+ * not kept before, so a re-score alone would judge the old counts again).
+ *
+ * The snapshot's signature was checked when it arrived and is not checked
+ * again; nothing in the day other than `evidence` is touched, so an
+ * operator's rejection (D-88) and the proof stand. With `apply` off, says
+ * what would change and writes nothing. Null when the raw snapshot is gone.
+ */
+export async function resummariseDeviceDay(deviceId: string, localDay: string, apply: boolean): Promise<Resummarised | null> {
+  const config = await getConfig();
+  const id = `${deviceId}:${localDay}`;
+  const [raw, day, device] = await Promise.all([
+    StepSnapshotModel.findById(id, { signedPayload: 1, uploadId: 1 }).lean(),
+    DeviceDayModel.findById(id, { evidence: 1, uploadId: 1, userId: 1 }).lean(),
+    DeviceModel.findById(deviceId, { counting: 1, firstSeenAt: 1, userId: 1 }).lean(),
+  ]);
+  // The kept snapshot is the one the day's evidence was built from; anything
+  // else would be a day described by two different uploads.
+  if (!raw || !day || raw.uploadId !== day.uploadId) return null;
+  const parsed = signedSnapshotSchema.parse(JSON.parse(raw.signedPayload));
+  const user = await UserModel.findById(day.userId, { timezone: 1 }).lean();
+  const zone = isValidTimeZone(parsed.clock.timezone)
+    ? parsed.clock.timezone
+    : user?.timezone && isValidTimeZone(user.timezone) ? user.timezone : config.locale.timezone;
+
+  const evidence = evidenceOf(
+    parsed,
+    { counting: device?.counting ?? null, localDay, zone, installedAt: device?.firstSeenAt ?? null },
+    config,
+  );
+
+  const windows = await MotionWindowModel.find(
+    { deviceId, localDay },
+    { dominantFrequencyHz: 1, variance: 1, stepsDuringWindow: 1, class: 1 },
+  ).lean();
+  const changed = windows
+    .map(window => ({
+      id: window._id,
+      class: classifyWindow(
+        {
+          dominantFrequencyHz: window.dominantFrequencyHz ?? 0,
+          variance: window.variance ?? 0,
+          stepsDuringWindow: window.stepsDuringWindow ?? 0,
+        },
+        config.activity.thresholds,
+      ),
+      was: window.class,
+    }))
+    .filter(window => window.class !== window.was);
+
+  if (apply) {
+    await DeviceDayModel.updateOne({ _id: id }, { $set: { evidence } });
+    if (changed.length > 0) {
+      await MotionWindowModel.bulkWrite(
+        changed.map(window => ({ updateOne: { filter: { _id: window.id }, update: { $set: { class: window.class } } } })),
+        { ordered: false },
+      );
+    }
+  }
+  return {
+    deviceId,
+    localDay,
+    before: (day.evidence as DeviceDayEvidence).motion,
+    after: evidence.motion,
+    windowsReclassified: changed.length,
+  };
 }
 
 /** Inserts what is not there yet; a row already stored is the dedupe working, not an error. */

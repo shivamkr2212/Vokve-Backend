@@ -1,6 +1,23 @@
 import type { AppConfig } from '../../config/defaults.js';
 import type { FlagLayer } from '../integrity/models.js';
-import { countedOf, type DeviceDayEvidence, type SourceEvidence } from './snapshot.js';
+import {
+  classifyWindow,
+  countedOf,
+  sampleReading,
+  type DeviceDayEvidence,
+  type MotionSample,
+  type SourceEvidence,
+} from './snapshot.js';
+
+/**
+ * Flag kinds that send a day to a person before its coins are paid (A27,
+ * D-139): the phone looked shaken for part of the day — the minutes around
+ * it are already left out, and whether the rest is honest is a judgement.
+ */
+export const REVIEW_FLAG_KINDS: readonly string[] = ['shake_windows'];
+
+/** Every kind that says a day's phone was shaken: what ⚙ `motion.shakeRepeatDays` counts. */
+export const SHAKE_FLAG_KINDS: readonly string[] = ['shake_windows', 'motion_shaken', 'shake_repeated'];
 
 /**
  * The fraud layers (BACKEND §7.5, RULES A14–A20), as pure functions of what
@@ -57,6 +74,101 @@ export interface DeviceInput {
 export interface HistoryDay {
   localDay: string;
   pedometerSteps: number | null;
+  /** The phone looked shaken that day, and no reviewer dismissed it (D-139). */
+  shaken?: boolean;
+}
+
+/**
+ * What the motion samples cost a device's day (D-139): the steps of the
+ * minutes around each sample that did not look like walking, left out of
+ * what verifies while the rest of the day stands — Sweatcoin's way, rather
+ * than refusing the day for a few bad samples.
+ */
+export interface MotionCut {
+  /** Left out of what this device verifies. */
+  steps: number;
+  /** Of the phone's own clean count, what was left out — what the phones' union subtracts. */
+  phoneSteps: number;
+  /** The samples that cost them. */
+  shake: number;
+  still: number;
+  /** The epoch minutes left out; empty when they could not be placed and a share was taken instead. */
+  minutes: number[];
+}
+
+const NO_CUT: MotionCut = { steps: 0, phoneSteps: 0, shake: 0, still: 0, minutes: [] };
+
+interface MotionReading {
+  stepWindows: number;
+  walk: number;
+  shake: number;
+  still: number;
+  other: number;
+  /** The samples that did not look like walking, when the day kept them. */
+  bad: MotionSample[] | null;
+}
+
+/**
+ * The day's samples read under the thresholds standing now. A day stored
+ * before the samples were kept has only the counts it was classified into
+ * when it arrived, and is read on those.
+ */
+function readMotion(motion: DeviceDayEvidence['motion'], t: ActivityConfig['thresholds']): MotionReading {
+  if (!motion.samples) {
+    return { stepWindows: motion.stepWindows, walk: motion.walk, shake: motion.shake, still: motion.still, other: motion.other, bad: null };
+  }
+  const reading: MotionReading = { stepWindows: 0, walk: 0, shake: 0, still: 0, other: 0, bad: [] };
+  for (const sample of motion.samples) {
+    const kind = classifyWindow(sampleReading(sample), t);
+    if (kind === 'idle') continue;
+    reading.stepWindows += 1;
+    reading[kind] += 1;
+    if (kind === 'shake' || kind === 'still') reading.bad!.push(sample);
+  }
+  return reading;
+}
+
+/**
+ * A sample is ten seconds standing for its whole sampling interval, so a bad
+ * one costs the minutes from half an interval before it to half an interval
+ * after (⚙ `tracker.motionSampling.intervalMinutes`). Without minutes to
+ * place them in — or samples to place — the bad samples' share of the count
+ * is left out instead.
+ */
+function cutForMotion(
+  ev: DeviceDayEvidence,
+  reading: MotionReading,
+  intervalMinutes: number,
+  candidate: number,
+  phoneClean: number,
+): MotionCut {
+  const badCount = reading.shake + reading.still;
+  if (badCount === 0 || reading.stepWindows === 0) return NO_CUT;
+  const minuteSteps = ev.minuteSteps ?? [];
+  if (reading.bad && reading.bad.length > 0 && minuteSteps.length > 0) {
+    const half = (Math.max(1, intervalMinutes) * 60_000) / 2;
+    const spans = reading.bad.map(([at, duration]) => [at - half, at + Math.max(0, duration) + half] as const);
+    const cut = minuteSteps.filter(([minute]) => {
+      const from = minute * 60_000;
+      return spans.some(([start, end]) => from < end && from + 60_000 > start);
+    });
+    const phoneSteps = Math.min(phoneClean, cut.reduce((sum, [, timed, untimed]) => sum + timed + untimed, 0));
+    return {
+      steps: Math.min(candidate, phoneSteps),
+      phoneSteps,
+      shake: reading.shake,
+      still: reading.still,
+      minutes: cut.map(([minute]) => minute),
+    };
+  }
+  const share = badCount / reading.stepWindows;
+  return {
+    steps: Math.round(candidate * share),
+    phoneSteps: Math.round(phoneClean * share),
+    shake: reading.shake,
+    still: reading.still,
+    minutes: [],
+  };
 }
 
 /**
@@ -117,7 +229,10 @@ export interface DeviceScore {
   flags: DayFlag[];
   hard: string[];
   verified: boolean;
+  /** `candidate` less what the motion samples cost (`motionCut`), when verified; 0 when not. */
   verifiedSteps: number;
+  /** The minutes around motion samples that did not look like walking, left out (D-139). */
+  motionCut: MotionCut;
 }
 
 type ActivityConfig = AppConfig['activity'];
@@ -408,6 +523,7 @@ export function scoreDevice(
 
   // ─── L4 · motion signature ──────────────────────────────────────────────
   let l4: number | null = null;
+  let motionCut: MotionCut = NO_CUT;
   const motionAsked = config.activity.tracker.motionSampling.enabled;
   if (ev.motion.status === 'unsupported' && input.key?.provider === 'app_attest' && input.key.attested) {
     // iOS has no background accelerometer, so an iPhone never has windows to
@@ -425,14 +541,31 @@ export function scoreDevice(
     } else {
       flag('L4', 'motion_disabled', 'info', { status: ev.motion.status });
     }
-  } else if (ev.motion.stepWindows > 0) {
-    const nonWalk = ev.motion.shake + ev.motion.still;
-    const share = nonWalk / ev.motion.stepWindows;
-    l4 = Math.round(100 * (1 - share));
-    if (share >= t.motion.nonWalkHardShare) {
-      flag('L4', 'motion_non_walk', 'hard', { share: round2(share), windows: ev.motion.stepWindows, shake: ev.motion.shake, still: ev.motion.still });
-    } else if (ev.motion.shake > 0) {
-      flag('L4', 'shake_windows', 'soft', { shake: ev.motion.shake, windows: ev.motion.stepWindows });
+  } else {
+    // D-139, the way Sweatcoin does it: a sample that does not look like
+    // walking costs the minutes it stood for, not the day. A shaken one also
+    // sends the day to a person; only strong evidence refuses the whole day.
+    const motion = readMotion(ev.motion, t);
+    if (motion.stepWindows > 0) {
+      const nonWalk = motion.shake + motion.still;
+      l4 = Math.round(100 * (1 - nonWalk / motion.stepWindows));
+      motionCut = cutForMotion(ev, motion, config.activity.tracker.motionSampling.intervalMinutes, candidate, phoneClean);
+      const shakeShare = motion.shake / motion.stepWindows;
+      // Today, and the earlier of the last seven days a reviewer did not clear.
+      const shakenDays = motion.shake > 0 ? 1 + history.slice(0, 6).filter(day => day.shaken).length : 0;
+      if (motion.stepWindows >= t.motion.hardMinWindows && shakeShare >= t.motion.shakeHardShare) {
+        flag('L4', 'motion_shaken', 'hard', { share: round2(shakeShare), windows: motion.stepWindows, shake: motion.shake });
+      } else if (motion.shake > 0 && shakenDays >= t.motion.shakeRepeatDays) {
+        flag('L4', 'shake_repeated', 'hard', { days: shakenDays, shake: motion.shake, windows: motion.stepWindows });
+      } else if (motion.shake > 0) {
+        // A27: the shaken minutes are already out; a person says whether the rest stands.
+        flag('L4', 'shake_windows', 'soft', { shake: motion.shake, windows: motion.stepWindows });
+      }
+      if (motionCut.steps > 0) {
+        flag('L4', 'motion_cut', 'info', {
+          steps: motionCut.steps, shake: motionCut.shake, still: motionCut.still, minutes: motionCut.minutes.length, windows: motion.stepWindows,
+        });
+      }
     }
   }
 
@@ -511,7 +644,8 @@ export function scoreDevice(
     flags,
     hard,
     verified,
-    verifiedSteps: verified ? candidate : 0,
+    verifiedSteps: verified ? Math.max(0, candidate - motionCut.steps) : 0,
+    motionCut,
   };
 }
 
@@ -560,10 +694,8 @@ export function unionPhones(inputs: DeviceInput[], scored: DeviceScore[], active
     const score = scored.find(s => s.deviceId === input.deviceId);
     const minutes = input.evidence.minuteSteps ?? [];
     let placed = 0;
-    let placedTimed = 0;
     for (const [at, timedSteps, untimedSteps] of minutes) {
       placed += timedSteps + untimedSteps;
-      placedTimed += timedSteps;
       higher(shown, at, timedSteps + untimedSteps);
       higher(timed, at, timedSteps);
     }
@@ -572,11 +704,16 @@ export function unionPhones(inputs: DeviceInput[], scored: DeviceScore[], active
     // ride back as steps no minute could account for.
     unplaced = Math.max(unplaced, countedOf(input.evidence) - placed);
     if (!score?.verified) continue;
-    // A verified phone's clean count — less what it recovered and flagged —
-    // spread over its timed minutes, so it never adds more than it verified.
-    const scale = placedTimed > score.phoneClean ? score.phoneClean / placedTimed : 1;
-    for (const [at, timedSteps] of minutes) higher(clean, at, timedSteps * scale);
-    unplacedClean = Math.max(unplacedClean, score.phoneClean - placedTimed);
+    // A verified phone's clean count — less what it recovered and flagged,
+    // and less the minutes its motion samples cost (D-139) — spread over the
+    // timed minutes it keeps, so it never adds more than it verified.
+    const cutAt = new Set(score.motionCut.minutes);
+    const cleanLeft = Math.max(0, score.phoneClean - score.motionCut.phoneSteps);
+    const kept = minutes.filter(([at]) => !cutAt.has(at));
+    const keptTimed = kept.reduce((sum, [, timedSteps]) => sum + timedSteps, 0);
+    const scale = keptTimed > cleanLeft ? cleanLeft / keptTimed : 1;
+    for (const [at, timedSteps] of kept) higher(clean, at, timedSteps * scale);
+    unplacedClean = Math.max(unplacedClean, cleanLeft - keptTimed);
   }
   const sum = (map: Map<number, number>) => [...map.values()].reduce((a, b) => a + b, 0);
   return {

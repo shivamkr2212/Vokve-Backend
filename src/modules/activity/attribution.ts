@@ -42,6 +42,8 @@ export interface StoredDevice {
   shown?: { steps: number; packageName: string | null };
   verified: boolean;
   verifiedSteps: number;
+  /** What the motion samples cost the day (D-139); absent on days scored before it. */
+  motionCut?: { steps: number; shake: number; still: number; minutes: number };
   displaySteps: number;
   plausibility: number;
   layers: Record<LayerName, number | null>;

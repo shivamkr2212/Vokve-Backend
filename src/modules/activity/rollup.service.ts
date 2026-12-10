@@ -12,7 +12,7 @@ import { updateTrust } from '../integrity/trust.service.js';
 import { evaluateChallenges } from '../challenges/service.js';
 import { refreshLeaderboardScore } from '../leaderboard/service.js';
 import { markEarned } from '../streak/service.js';
-import { scoreDay, type DeviceInput, type DayFlag } from './layers.js';
+import { SHAKE_FLAG_KINDS, scoreDay, type DeviceInput, type DayFlag } from './layers.js';
 import { ActivityDailyModel, DeviceDayModel } from './models.js';
 import { creditStepsForDay, getDay } from './service.js';
 import { countedOf, hourFinder, type DeviceDayEvidence } from './snapshot.js';
@@ -112,9 +112,22 @@ export async function rollupDay(userId: string, localDay: string, now = new Date
     }),
   );
 
+  // The earlier days the phone looked shaken on and nobody cleared: what
+  // ⚙ `motion.shakeRepeatDays` counts (D-139). A dismissed flag was a
+  // person saying the day was honest, so it does not count against the next.
+  const shakenDays = history.length === 0
+    ? new Set<string>()
+    : new Set(
+        await FraudFlagModel.distinct('localDay', {
+          userId,
+          localDay: { $in: history.map(h => h.localDay) },
+          kind: { $in: [...SHAKE_FLAG_KINDS] },
+          status: { $ne: 'dismissed' },
+        }),
+      );
   const score = scoreDay(
     inputs,
-    history.map(h => ({ localDay: h.localDay, pedometerSteps: h.pedometerSteps ?? null })),
+    history.map(h => ({ localDay: h.localDay, pedometerSteps: h.pedometerSteps ?? null, shaken: shakenDays.has(h.localDay) })),
     now,
     config,
   );
@@ -227,6 +240,8 @@ export async function rollupDay(userId: string, localDay: string, now = new Date
               },
               verified: device.verified,
               verifiedSteps: device.verifiedSteps,
+              // What the motion samples cost the day, minute by minute (D-139).
+              motionCut: { steps: device.motionCut.steps, shake: device.motionCut.shake, still: device.motionCut.still, minutes: device.motionCut.minutes.length },
               displaySteps: device.displaySteps,
               plausibility: device.plausibility,
               layers: device.layers,

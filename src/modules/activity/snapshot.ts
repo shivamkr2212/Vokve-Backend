@@ -183,19 +183,51 @@ export type SnapshotWindow = z.infer<typeof windowSchema>;
 export type WindowClass = 'walk' | 'shake' | 'still' | 'other' | 'idle';
 type Thresholds = AppConfig['activity']['thresholds'];
 
+/** What a window has to say for itself: its beat, how hard it moved, and the steps counted in it. */
+export type WindowReading = Pick<SnapshotWindow, 'dominantFrequencyHz' | 'variance' | 'stepsDuringWindow'>;
+
 /**
  * What one motion window looked like (RULES A16): a walk's dominant
- * frequency sits at the stride, a hand shake is fast and hard, and steps
+ * frequency sits at the step, a hand shake is fast and hard, and steps
  * counted while nothing moves rhythmically are a phone in a car or on a desk.
+ *
+ * Two readings were wrong before D-139, and both cost real walks their day:
+ *
+ *   - **A phone on one leg beats once per stride.** In a trouser pocket the
+ *     phone swings with one leg, so the strongest beat is every second step
+ *     — 0.9 Hz at an ordinary 1.8 steps a second — which sat under
+ *     `stillMaxHz` and read as a phone lying still. A phone that really is
+ *     still barely moves (variance near 0); one swinging with a leg moves
+ *     as much as any walk. So half the walking band, with the movement of a
+ *     body behind it, is walking.
+ *   - **A step or two says nothing.** The counter ticks once when a phone
+ *     is picked up off a desk, with no rhythm around it, and the window that
+ *     caught it read as "still" — a whole sample of evidence from one step.
+ *     Under ⚙ `minWindowSteps` a window is not read at all.
  */
-export function classifyWindow(window: SnapshotWindow, t: Thresholds): WindowClass {
-  if (window.stepsDuringWindow <= 0) return 'idle';
+export function classifyWindow(window: WindowReading, t: Thresholds): WindowClass {
+  if (window.stepsDuringWindow <= 0 || window.stepsDuringWindow < t.motion.minWindowSteps) return 'idle';
   const hz = window.dominantFrequencyHz;
   if (hz >= t.motion.shakeMinHz && window.variance >= t.motion.shakeMinVariance) return 'shake';
   if (hz >= t.motion.walkMinHz && hz <= t.motion.walkMaxHz) return 'walk';
+  if (hz >= t.motion.walkMinHz / 2 && hz < t.motion.walkMinHz && window.variance >= t.motion.strideMinVariance) return 'walk';
   if (hz < t.motion.stillMaxHz) return 'still';
   return 'other';
 }
+
+/**
+ * A window with steps in it, as the evidence keeps it: `[startedAt (epoch
+ * ms), durationMs, dominantFrequencyHz, variance, stepsDuringWindow]`.
+ * Kept raw rather than classified, so a day scored again is read under the
+ * thresholds standing then, and a bad one can be placed in time (D-139).
+ */
+export type MotionSample = [number, number, number, number, number];
+
+export const sampleReading = ([, , hz, variance, steps]: MotionSample): WindowReading => ({
+  dominantFrequencyHz: hz,
+  variance,
+  stepsDuringWindow: steps,
+});
 
 export interface SourceEvidence {
   packageName: string;
@@ -267,11 +299,17 @@ export interface DeviceDayEvidence {
   motion: {
     status: 'enabled' | 'disabled' | 'absent' | 'unsupported';
     windows: number;
+    /** The counts below are as the thresholds read them when the day arrived; `samples` is what the scoring reads. */
     stepWindows: number;
     walk: number;
     shake: number;
     still: number;
     other: number;
+    /**
+     * Every window with a step in it, raw, oldest first (D-139). Absent on
+     * days stored before it was kept: those are judged on the counts above.
+     */
+    samples?: MotionSample[];
   };
   checks: {
     enabled: boolean;
@@ -359,9 +397,19 @@ export function summarise(snapshot: SignedSnapshot, config: AppConfig['activity'
   }
 
   const windows = snapshot.motionWindows ?? [];
+  const samples: MotionSample[] = windows
+    .filter(window => window.stepsDuringWindow > 0)
+    .sort((a, b) => a.startedAt - b.startedAt)
+    .map(window => [
+      window.startedAt,
+      window.durationMs,
+      round3(window.dominantFrequencyHz),
+      round3(window.variance),
+      Math.round(window.stepsDuringWindow),
+    ]);
   const motion = { walk: 0, shake: 0, still: 0, other: 0, stepWindows: 0 };
-  for (const window of windows) {
-    const kind = classifyWindow(window, t);
+  for (const sample of samples) {
+    const kind = classifyWindow(sampleReading(sample), t);
     if (kind === 'idle') continue;
     motion.stepWindows += 1;
     motion[kind] += 1;
@@ -434,7 +482,7 @@ export function summarise(snapshot: SignedSnapshot, config: AppConfig['activity'
       .filter(([, [timed, untimed]]) => timed + untimed > 0)
       .sort(([a], [b]) => a - b)
       .map(([at, [timed, untimed]]) => [at, Math.round(timed), Math.round(untimed)]),
-    motion: { status: snapshot.motionWindowsStatus ?? 'absent', windows: windows.length, ...motion },
+    motion: { status: snapshot.motionWindowsStatus ?? 'absent', windows: windows.length, ...motion, samples },
     checks: {
       enabled: snapshot.integrity.enabled,
       mode: snapshot.integrity.mode,
@@ -466,3 +514,5 @@ export function summarise(snapshot: SignedSnapshot, config: AppConfig['activity'
     },
   };
 }
+
+const round3 = (value: number) => Math.round(value * 1000) / 1000;

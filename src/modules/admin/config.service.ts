@@ -147,7 +147,11 @@ export const stepsConfigPatch = z
                 shakeMinHz: z.number().min(0).max(40),
                 shakeMinVariance: z.number().min(0).max(1000),
                 stillMaxHz: z.number().min(0).max(20),
-                nonWalkHardShare: ratio,
+                strideMinVariance: z.number().min(0).max(1000),
+                minWindowSteps: z.number().int().min(1).max(100),
+                shakeHardShare: ratio,
+                hardMinWindows: z.number().int().min(1).max(500),
+                shakeRepeatDays: z.number().int().min(1).max(7),
                 absentScore: score,
               })
               .strict()

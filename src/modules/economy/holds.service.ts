@@ -1,6 +1,7 @@
 import { getConfig } from '../../config/remote.js';
 import { logger } from '../../lib/logger.js';
 import { ActivityDailyModel } from '../activity/models.js';
+import { REVIEW_FLAG_KINDS } from '../activity/layers.js';
 import { FraudFlagModel } from '../integrity/models.js';
 import { CoinHoldModel } from './models.js';
 import { release, voidHold } from './service.js';
@@ -13,6 +14,10 @@ export interface ReleaseResult {
   voided: number;
   /** In shadow mode: holds that would have been voided, released instead. */
   wouldVoid: number;
+  /** Holds left where they are because their day waits for a person (D-139). */
+  awaitingReview: number;
+  /** In shadow mode: holds that would have waited for a person, released instead. */
+  wouldAwaitReview: number;
 }
 
 /**
@@ -38,6 +43,20 @@ async function voidReason(hold: { userId: string; source: string; referenceType:
 }
 
 /**
+ * Whether a step hold's day waits for a person (A27, D-139): its phone looked
+ * shaken for part of the day, and nobody has said yet whether the rest of it
+ * stands. Dismissing the flag lets the hold go on the next run; confirming it
+ * voids the hold (`confirmFlag`).
+ */
+async function awaitsReview(hold: { userId: string; source: string; referenceType: string; referenceId: string }): Promise<boolean> {
+  if (hold.source !== 'steps' || hold.referenceType !== 'activity_day') return false;
+  const localDay = hold.referenceId.split(':')[0];
+  return Boolean(
+    await FraudFlagModel.exists({ userId: hold.userId, localDay, kind: { $in: [...REVIEW_FLAG_KINDS] }, status: 'open' }),
+  );
+}
+
+/**
  * The `releaseHolds` job (RULES E15): every hold whose window has passed is
  * paid out, unless the day has since been found wanting, in which case it is
  * voided with the reason. A hold with no `releaseAfter` waits for a person
@@ -49,7 +68,7 @@ async function voidReason(hold: { userId: string; source: string; referenceType:
  */
 export async function releaseDueHolds(now = new Date()): Promise<ReleaseResult> {
   const config = await getConfig();
-  const result: ReleaseResult = { released: 0, voided: 0, wouldVoid: 0 };
+  const result: ReleaseResult = { released: 0, voided: 0, wouldVoid: 0, awaitingReview: 0, wouldAwaitReview: 0 };
   const due = await CoinHoldModel.find({ status: 'held', releaseAfter: { $ne: null, $lte: now } })
     .sort({ releaseAfter: 1 })
     .limit(BATCH)
@@ -65,6 +84,14 @@ export async function releaseDueHolds(now = new Date()): Promise<ReleaseResult> 
       if (reason) {
         result.wouldVoid += 1;
         logger.info({ holdId: hold._id, userId: hold.userId, reason }, 'holds.would_void');
+      } else if (await awaitsReview(hold)) {
+        // Waiting is a cost too, so shadow mode only says it would have.
+        if (!config.trust.shadow) {
+          result.awaitingReview += 1;
+          continue;
+        }
+        result.wouldAwaitReview += 1;
+        logger.info({ holdId: hold._id, userId: hold.userId }, 'holds.would_await_review');
       }
       if ((await release(hold._id)) === 'released') result.released += 1;
     } catch (err) {

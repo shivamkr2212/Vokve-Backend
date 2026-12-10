@@ -190,8 +190,12 @@ const FLAG_MESSAGES: Record<string, string> = {
   stride_incoherent: 'The distance does not fit the number of steps.',
   motion_disabled: 'Motion sampling is turned off.',
   motion_unsupported: 'iPhones have no motion sampling; the day is judged without it.',
+  // Retired by D-139; kept so a day scored before it still reads.
   motion_non_walk: 'Most of the motion looked like shaking or standing still, not walking.',
-  shake_windows: 'Some of the motion looked like the phone being shaken.',
+  shake_windows: 'Some of the motion looked like the phone being shaken, so a person will check the day before its coins are paid.',
+  motion_shaken: 'Most of the motion looked like the phone being shaken, not walked.',
+  shake_repeated: 'The phone looked shaken on several days this week.',
+  motion_cut: 'Steps from moments when the motion did not look like walking were left out.',
   night_steps: 'A lot of the steps were taken between 1 and 5 in the morning.',
   new_install_volume: 'A very high count within a day of installing.',
   round_totals: 'Several days ended on exactly round numbers.',
@@ -340,6 +344,15 @@ function explain(
     );
   } else if (best.sources.length === 0) {
     lines.push(best.sourcesStatus === 'read' ? 'No other app recorded steps today.' : SOURCES_STATUS_NOTES[best.sourcesStatus] ?? 'Health Connect was not read.');
+  }
+  // D-139: the minutes around a motion sample that did not look like walking
+  // are left out, and the rest of the day stands.
+  const cut = best.motionCut;
+  if (day.verified && cut && cut.steps > 0) {
+    const why = cut.shake > 0 && cut.still > 0
+      ? 'the phone looked shaken, or was counting while it lay still'
+      : cut.shake > 0 ? 'the phone looked shaken' : 'the phone was counting while it lay still';
+    lines.push(`${plural(cut.steps, 'step', 'steps')} from moments when ${why} ${cut.steps === 1 ? 'is' : 'are'} left out.`);
   }
   lines.push(
     day.verified

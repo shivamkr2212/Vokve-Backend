@@ -155,6 +155,19 @@ function validate(config: AppConfig): void {
   if (!(t.motion.absentScore >= 0 && t.motion.absentScore <= 100)) {
     throw new Error(`activity.thresholds.motion.absentScore (${t.motion.absentScore}) must be a score, 0–100`);
   }
+  // A sample under the walking band is read as a stride only above half of
+  // it (D-139), so the band has to be there to halve.
+  if (!(t.motion.walkMinHz > 0 && t.motion.walkMinHz < t.motion.walkMaxHz)) {
+    throw new Error(
+      `activity.thresholds.motion.walkMinHz (${t.motion.walkMinHz}) must be above 0 and below walkMaxHz (${t.motion.walkMaxHz})`,
+    );
+  }
+  if (!(t.motion.shakeHardShare > 0 && t.motion.shakeHardShare <= 1)) {
+    throw new Error(`activity.thresholds.motion.shakeHardShare (${t.motion.shakeHardShare}) must sit inside 0–1, above 0`);
+  }
+  if (!Number.isInteger(t.motion.minWindowSteps) || t.motion.minWindowSteps < 1) {
+    throw new Error(`activity.thresholds.motion.minWindowSteps (${t.motion.minWindowSteps}) must be a whole number, at least 1`);
+  }
   // The water ladder has to climb (RULES Y1b): a single drink, then the ask,
   // then the health note, then the refusal. Out of order, a member could be
   // refused a day they were never warned about — or, worse, have their own
