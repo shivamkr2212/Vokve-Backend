@@ -27,7 +27,8 @@
     "admin:totp": "tsx src/scripts/admin-totp.ts",
     "staff:create-admin": "tsx src/scripts/staff-create-admin.ts",
     "config:retired-defaults": "tsx src/scripts/config-retired-defaults.ts",
-    "shop:demo": "tsx src/scripts/shop-demo.ts"
+    "shop:demo": "tsx src/scripts/shop-demo.ts",
+    "catalogue:clear": "tsx src/scripts/catalogue-clear.ts"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1162.0",
