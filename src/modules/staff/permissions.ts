@@ -400,6 +400,7 @@ export const ROUTE_PERMISSIONS: Record<string, RouteRule> = {
   'GET /admin/shop/reviews': 'reviews.view',
   'PUT /admin/shop/reviews/:reviewId': 'reviews.edit',
   'POST /admin/shop/reviews/:reviewId/photos/:photoId': 'reviews.edit',
+  'POST /admin/shop/reviews/:reviewId/keep': 'reviews.edit',
   'DELETE /admin/shop/reviews/:reviewId': 'reviews.delete',
   'GET /admin/shop/questions': 'reviews.view',
   'PUT /admin/shop/questions/:questionId': 'reviews.edit',

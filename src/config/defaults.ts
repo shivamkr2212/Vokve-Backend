@@ -1409,6 +1409,13 @@ export const CONFIG_DEFAULTS = {
     reviewPhotosMax: 5,
     reviewPhotoMaxKb: 1024,
     reviewPhotosNeedApproval: true,
+    /**
+     * Reported reviews (D-140): this many members reporting a review takes
+     * it off the product page for everyone but its writer until the team
+     * looks on the panel's Reviews page. 0 leaves every review up until the
+     * team acts. A member who reports one never sees it again either way.
+     */
+    reviewReportsToHide: 3,
   },
   /**
    * Sponsored products in the shop (D-130): ad banners between the shop's

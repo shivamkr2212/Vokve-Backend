@@ -34,6 +34,28 @@ const escape = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\
 
 const BOUGHT_STATUSES = ['placed', 'confirmed', 'shipped', 'delivered'];
 
+/** Reported since the team last looked (D-140): the report queue. */
+const REPORTS_OPEN = {
+  reportedAt: { $type: 'date' },
+  $expr: { $gt: ['$reportedAt', { $ifNull: ['$reportsSeenAt', new Date(0)] }] },
+};
+
+type ReportRow = { userId: string; reason: string; note?: string | null; at: Date };
+
+/** A review's reports as the panel reads them. Reporters are not named: the reasons are what matter. */
+function reportsOf(row: { reports?: ReportRow[]; reportsSeenAt?: Date | null; hiddenAt?: Date | null }) {
+  const seen = row.reportsSeenAt?.getTime() ?? 0;
+  const all = [...(row.reports ?? [])].sort((a, b) => b.at.getTime() - a.at.getTime());
+  return {
+    total: all.length,
+    open: all.filter(entry => entry.at.getTime() > seen).length,
+    hidden: Boolean(row.hiddenAt),
+    hiddenAt: iso(row.hiddenAt),
+    seenAt: iso(row.reportsSeenAt),
+    latest: all.slice(0, 10).map(entry => ({ reason: entry.reason, note: entry.note ?? null, at: iso(entry.at) })),
+  };
+}
+
 export const reviewQuery = z.object({
   /** Words in the review, its title, the author's name, or an item slug. */
   q: z.string().max(160).default(''),
@@ -44,6 +66,8 @@ export const reviewQuery = z.object({
   verified: z.enum(['any', 'yes', 'no']).default('any'),
   /** `waiting` is the photo queue (D-130): reviews with a photo the team has not looked at. */
   photos: z.enum(['any', 'with', 'waiting']).default('any'),
+  /** `open` is the report queue (D-140): reported since the team last looked. `ever` is any report at all. */
+  reported: z.enum(['any', 'open', 'ever']).default('any'),
   limit: z.coerce.number().int().min(1).max(100).default(25),
   offset: z.coerce.number().int().min(0).max(100_000).default(0),
   sort: z.enum(['newest', 'oldest', 'lowest', 'highest']).default('newest'),
@@ -71,6 +95,8 @@ export async function listReviews(query: ReviewQuery) {
   if (query.verified === 'no') filter.verified = { $ne: true };
   if (query.photos === 'with') filter['photos.0'] = { $exists: true };
   if (query.photos === 'waiting') filter['photos.status'] = 'pending';
+  if (query.reported === 'open') Object.assign(filter, REPORTS_OPEN);
+  if (query.reported === 'ever') filter.reportedAt = { $type: 'date' };
 
   const order: Record<string, 1 | -1> =
     query.sort === 'oldest'
@@ -81,7 +107,7 @@ export async function listReviews(query: ReviewQuery) {
           ? { rating: -1, createdAt: -1 }
           : { createdAt: -1 };
 
-  const [rows, total, spread, waiting] = await Promise.all([
+  const [rows, total, spread, waiting, reportsWaiting] = await Promise.all([
     ReviewModel.find(filter).sort(order).skip(query.offset).limit(query.limit).lean(),
     ReviewModel.countDocuments(filter),
     ReviewModel.aggregate<{ _id: number; reviews: number }>([
@@ -96,6 +122,8 @@ export async function listReviews(query: ReviewQuery) {
       { $match: { 'photos.status': 'pending' } },
       { $count: 'n' },
     ]),
+    // The report queue's length, shop-wide too (D-140).
+    ReviewModel.countDocuments(REPORTS_OPEN),
   ]);
 
   const itemIds = [...new Set(rows.map(row => row.itemId))];
@@ -130,6 +158,8 @@ export async function listReviews(query: ReviewQuery) {
     summary: { reviews: total, average, histogram },
     /** Review photos waiting for a look, shop-wide (D-130). */
     photosWaiting: waiting[0]?.n ?? 0,
+    /** Reviews reported since the team last looked, shop-wide (D-140). */
+    reportsWaiting,
     data: rows.map(row => {
       const item = itemOf.get(row.itemId);
       const member = memberOf.get(row.userId);
@@ -159,6 +189,8 @@ export async function listReviews(query: ReviewQuery) {
           url: photo.status === 'rejected' ? null : reviewPhotoUrl(photo.id),
           at: iso(photo.at),
         })),
+        /** Who reported it and why (D-140), newest first; `open` is since the team last looked. */
+        reports: reportsOf(row),
         createdAt: iso((row as { createdAt?: Date }).createdAt),
         updatedAt: iso((row as { updatedAt?: Date }).updatedAt),
       };
@@ -213,6 +245,36 @@ async function queueLength(): Promise<{ photosWaiting: number }> {
     { $count: 'n' },
   ]);
   return { photosWaiting: row?.n ?? 0 };
+}
+
+export const keepReviewBody = z.object({ note: z.string().trim().max(300).optional() }).strict();
+
+/**
+ * The team has read a reported review and keeps it (D-140): it leaves the
+ * queue and, if the reports had hidden it, it is back on the product page.
+ * Its reporters still do not see it, and a new report puts it back in the
+ * queue. To take it down instead, delete it.
+ */
+export async function keepReportedReview(actor: string, reviewId: string, body: z.infer<typeof keepReviewBody>, now = new Date()) {
+  const review = await ReviewModel.findById(reviewId, { itemId: 1, reports: 1, reportsSeenAt: 1, hiddenAt: 1 }).lean();
+  if (!review) throw Errors.notFound('That review');
+  const before = reportsOf(review);
+  await ReviewModel.updateOne({ _id: reviewId }, { $set: { reportsSeenAt: now, hiddenAt: null } });
+  await AuditLogModel.create({
+    actorType: 'admin',
+    actorId: actor,
+    action: 'shop.review_reports_kept',
+    subjectType: 'review',
+    subjectId: reviewId,
+    before: { open: before.open, total: before.total, hidden: before.hidden },
+    after: { open: 0, hidden: false, note: body.note ?? null },
+  });
+  return {
+    id: reviewId,
+    itemId: review.itemId,
+    unhidden: before.hidden,
+    reportsWaiting: await ReviewModel.countDocuments(REPORTS_OPEN),
+  };
 }
 
 export const deleteReviewBody = z.object({ reason: z.string().trim().min(3).max(300) }).strict();

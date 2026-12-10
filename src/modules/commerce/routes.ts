@@ -13,7 +13,7 @@ import { requireVerifiedContacts } from '../../middleware/verified.js';
 import {
   addToWishlist, addressBody, cancelOrder, checkout, clearCart, countOrders, createAddress, deleteAddress, deleteReview, getCart, getItem, getOrder,
   applyCoupon, deliveryPreferencesBody, getDeliveryPreferences, listAddresses, listItems, shopTree, listOrders, listReviews, listWishlist, payOrder, quote, removeCartLine, removeCoupon,
-  removeFromWishlist, reorder, reviewBody, setCartLine, setDefaultAddress, setDeliveryPreferences, shopConfig, updateAddress, upsertReview, wishlistIds,
+  removeFromWishlist, reorder, reportReview, reviewBody, reviewReportBody, setCartLine, setDefaultAddress, setDeliveryPreferences, shopConfig, updateAddress, upsertReview, wishlistIds,
   changeOrderAddress, productDelivery, reviewPhotoBody, uploadReviewPhoto,
 } from './service.js';
 import { adsFor } from './ads.service.js';
@@ -197,6 +197,19 @@ commerceRouter.delete('/shop/items/:id/reviews/me', async (req, res) => {
   await deleteReview(req.ctx.userId!, req.params.id as string);
   res.json({ ok: true });
 });
+
+/**
+ * Reports somebody else's review (D-140): the reporter stops seeing it, the
+ * panel's queue gets it, and enough reports hide it until the team looks.
+ */
+commerceRouter.post(
+  '/shop/items/:id/reviews/:reviewId/report',
+  rateLimit({ name: 'review-report-user', max: 30, windowSeconds: 3600, by: 'user' }),
+  validate('body', reviewReportBody),
+  async (req, res) => {
+    res.json(await reportReview(req.ctx.userId!, req.params.id as string, req.params.reviewId as string, req.body));
+  },
+);
 
 // ─── Wishlist ──────────────────────────────────────────────────────────────
 

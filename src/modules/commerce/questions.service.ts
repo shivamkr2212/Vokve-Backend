@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { shopQuestionPageSchema, shopQuestionSchema, type ShopQuestion, type ShopQuestionPage } from '../../contracts/index.js';
 import { Errors } from '../../lib/errors.js';
 import { newId } from '../../lib/ids.js';
+import { assertNoRudeWords } from '../../lib/wordFilter.js';
 import { ShopItemModel, ShopQuestionModel } from './models.js';
 import { authorNameFor } from './service.js';
 
@@ -95,6 +96,7 @@ const MAX_WAITING = 3;
 /** Asks one. The same words asked again while the first waits are the first, not a second. */
 export async function askQuestion(userId: string, itemId: string, body: QuestionBody): Promise<ShopQuestion> {
   await assertOnSale(itemId);
+  assertNoRudeWords({ question: body.question });
   const waiting = await ShopQuestionModel.find({ userId, itemId, status: 'pending' }).lean<QuestionRow[]>();
   const same = waiting.find(row => row.question.trim().toLowerCase() === body.question.toLowerCase());
   if (same) return toQuestion(same, userId);

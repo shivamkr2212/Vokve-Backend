@@ -451,6 +451,7 @@ function validateProductPage(page: AppConfig['productPage']): void {
   whole('recentlyViewedDays', 1, 365);
   whole('reviewPhotosMax', 0, 10);
   whole('reviewPhotoMaxKb', 100, 5120);
+  whole('reviewReportsToHide', 0, 50);
   if (typeof page.reviewPhotosNeedApproval !== 'boolean') {
     throw new Error('productPage.reviewPhotosNeedApproval must be true or false');
   }

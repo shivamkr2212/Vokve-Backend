@@ -1131,6 +1131,13 @@ export const reviewSchema = z.object({
 });
 export type Review = z.infer<typeof reviewSchema>;
 
+/**
+ * Why a member reports somebody else's review (D-140). The app offers these
+ * and nothing else; `note` carries anything more they want to say.
+ */
+export const reviewReportReasonSchema = z.enum(['offensive', 'spam', 'personal_info', 'not_about_product', 'other']);
+export type ReviewReportReason = z.infer<typeof reviewReportReasonSchema>;
+
 export const reviewSummarySchema = ratingSummarySchema.extend({
   /** How many reviews gave one star, two, … five — in that order. */
   histogram: z.array(z.number().int().nonnegative()).length(5),

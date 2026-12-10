@@ -137,7 +137,7 @@ import {
   removeWishlistEntry,
 } from './baskets.service.js';
 import { addTester, getMaintenance, maintenanceBody, maintenanceFlag, removeTester, setMaintenance, testerBody } from './maintenance.service.js';
-import { deleteReview, deleteReviewBody, judgeReviewPhoto, listReviews, reviewPatch, reviewPhotoVerdict, reviewQuery, updateReview } from './reviews.service.js';
+import { deleteReview, deleteReviewBody, judgeReviewPhoto, keepReportedReview, keepReviewBody, listReviews, reviewPatch, reviewPhotoVerdict, reviewQuery, updateReview } from './reviews.service.js';
 import { bannerBody, bannerDeleteBody, bannerPatch, createBanner, deleteBanner, listBanners, updateBanner } from './banners.service.js';
 import {
   addFaq,
@@ -1273,6 +1273,11 @@ adminUsersRouter.put('/admin/shop/reviews/:reviewId', validate('body', reviewPat
 /** Publishes a review photo, or rejects it and deletes it (D-130). */
 adminUsersRouter.post('/admin/shop/reviews/:reviewId/photos/:photoId', validate('body', reviewPhotoVerdict), async (req, res) => {
   res.json(await judgeReviewPhoto(req.ctx.adminActor!, String(req.params.reviewId), String(req.params.photoId), req.body));
+});
+
+/** Keeps a reported review (D-140): out of the report queue, and back on the page if the reports had hidden it. */
+adminUsersRouter.post('/admin/shop/reviews/:reviewId/keep', validate('body', keepReviewBody), async (req, res) => {
+  res.json(await keepReportedReview(req.ctx.adminActor!, String(req.params.reviewId), req.body));
 });
 
 /** Takes one down and recounts the item's rating, which every list reads. */

@@ -1,7 +1,8 @@
 import { Schema, model } from 'mongoose';
-import { orderStatusSchema, shopBadgeSchema } from '../../contracts/index.js';
+import { orderStatusSchema, reviewReportReasonSchema, shopBadgeSchema } from '../../contracts/index.js';
 
 export const ORDER_STATUSES = orderStatusSchema.options;
+export const REVIEW_REPORT_REASONS = reviewReportReasonSchema.options;
 
 /**
  * The shelves themselves (RULES R9), and the subcategories filed under each.
@@ -260,6 +261,20 @@ const reviewSchema = new Schema(
       type: [{ _id: false, id: { type: String, required: true }, status: { type: String, enum: ['approved', 'pending', 'rejected'], default: 'pending' }, at: { type: Date, default: Date.now } }],
       default: [],
     },
+    /**
+     * Members who reported it (D-140), one entry each. Kept after the team
+     * has looked, because a reporter never sees the review again.
+     */
+    reports: {
+      type: [{ _id: false, userId: { type: String, required: true }, reason: { type: String, enum: REVIEW_REPORT_REASONS, required: true }, note: { type: String, default: null }, at: { type: Date, default: Date.now } }],
+      default: [],
+    },
+    /** The newest report. Later than `reportsSeenAt` (or that unset) puts it in the panel's queue. */
+    reportedAt: { type: Date, default: null },
+    /** When the team last looked at its reports and kept it. */
+    reportsSeenAt: { type: Date, default: null },
+    /** Off the product page for everyone but its writer: enough open reports (⚙ `productPage.reviewReportsToHide`). */
+    hiddenAt: { type: Date, default: null },
   },
   { timestamps: true, collection: 'reviews' },
 );
@@ -267,6 +282,8 @@ reviewSchema.index({ 'photos.status': 1, updatedAt: -1 });
 reviewSchema.index({ itemId: 1, userId: 1 }, { unique: true });
 reviewSchema.index({ itemId: 1, createdAt: -1 });
 reviewSchema.index({ itemId: 1, rating: -1, createdAt: -1 });
+// The panel's report queue (D-140).
+reviewSchema.index({ reportedAt: -1 }, { partialFilterExpression: { reportedAt: { $type: 'date' } } });
 export const ReviewModel = model('Review', reviewSchema);
 
 /**

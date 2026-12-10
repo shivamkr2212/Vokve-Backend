@@ -16,6 +16,7 @@ import {
   type PaymentMethod, type PaymentProof,
 } from '../../lib/payments.js';
 import { isWhatsAppUsable, sendWhatsApp } from '../../lib/whatsapp.js';
+import { assertNoRudeWords } from '../../lib/wordFilter.js';
 import {
   addressSchema,
   cartSchema,
@@ -26,6 +27,7 @@ import {
   quoteSchema,
   reorderResultSchema,
   reviewPageSchema,
+  reviewReportReasonSchema,
   reviewSchema,
   shopCategorySummarySchema,
   shopConfigSchema,
@@ -845,9 +847,9 @@ function toReview(row: ReviewRow, readerId: string | null): Review {
 }
 
 /** The newest published photos on an item, and how many there are — the "Customer photos" strip (D-130). */
-async function customerPhotos(itemId: string, limit = 12): Promise<{ photos: ReviewPage['photos']; photoCount: number }> {
+async function customerPhotos(itemId: string, readerId: string | null, limit = 12): Promise<{ photos: ReviewPage['photos']; photoCount: number }> {
   const [result] = await ReviewModel.aggregate<{ latest: { _id: string; id: string }[]; total: { n: number }[] }>([
-    { $match: { itemId, 'photos.status': 'approved' } },
+    { $match: { itemId, 'photos.status': 'approved', ...shownTo(readerId) } },
     { $unwind: '$photos' },
     { $match: { 'photos.status': 'approved' } },
     { $sort: { 'photos.at': -1, _id: 1 } },
@@ -946,17 +948,31 @@ async function recomputeRating(itemId: string): Promise<void> {
   await ShopItemModel.updateOne({ _id: itemId }, { $set: { ratingAverage: average, ratingCount: count } });
 }
 
+/**
+ * The reviews a reader is shown (D-140): their own whatever happens to it,
+ * and anybody else's that is not hidden and that they have not reported. A
+ * report takes the review away from its reporter at once; enough of them
+ * take it away from everyone until the team looks.
+ *
+ * The stars still count while a review is hidden. The words are the
+ * problem, and a review the team takes down is recounted then.
+ */
+function shownTo(readerId: string | null): Record<string, unknown> {
+  const others = { hiddenAt: null, ...(readerId ? { 'reports.userId': { $ne: readerId } } : {}) };
+  return readerId ? { $or: [{ userId: readerId }, others] } : others;
+}
+
 export async function listReviews(itemId: string, readerId: string | null, sort: ReviewSort = 'recent', cursor?: string, limit = 10): Promise<ReviewPage> {
   const exists = await ShopItemModel.exists({ _id: itemId, active: true });
   if (!exists) throw Errors.notFound('That item');
   const offset = offsetOf(cursor);
   const [rows, summary, mine] = await Promise.all([
-    ReviewModel.find({ itemId }).sort(REVIEW_SORTS[sort]).skip(offset).limit(limit + 1).lean(),
+    ReviewModel.find({ itemId, ...shownTo(readerId) }).sort(REVIEW_SORTS[sort]).skip(offset).limit(limit + 1).lean(),
     summarise(itemId),
     readerId ? ReviewModel.findOne({ itemId, userId: readerId }).lean() : null,
   ]);
   const page = rows.slice(0, limit);
-  const [strip, rules] = await Promise.all([offset === 0 ? customerPhotos(itemId) : Promise.resolve(null), photoRules()]);
+  const [strip, rules] = await Promise.all([offset === 0 ? customerPhotos(itemId, readerId) : Promise.resolve(null), photoRules()]);
   return reviewPageSchema.parse({
     data: page.map(r => toReview(r as unknown as ReviewRow, readerId)),
     nextCursor: rows.length > limit ? cursorFor(offset + limit) : null,
@@ -985,6 +1001,7 @@ export const BOUGHT_STATUSES: readonly OrderStatus[] = ['placed', 'confirmed', '
 export async function upsertReview(userId: string, itemId: string, body: ReviewBody, now = new Date()): Promise<Review> {
   const exists = await ShopItemModel.exists({ _id: itemId, active: true });
   if (!exists) throw Errors.notFound('That item');
+  assertNoRudeWords({ title: body.title, body: body.body });
   const [authorName, bought, photos] = await Promise.all([
     authorNameFor(userId),
     OrderModel.exists({ userId, 'items.itemId': itemId, status: { $in: BOUGHT_STATUSES } }),
@@ -1036,6 +1053,44 @@ export async function deleteReview(userId: string, itemId: string): Promise<void
   if (gone.deletedCount === 0) throw Errors.notFound('Your review');
   await MediaModel.deleteMany({ userId, kind: 'review', ref: itemId });
   await recomputeRating(itemId);
+}
+
+export const reviewReportBody = z.object({
+  reason: reviewReportReasonSchema,
+  /** Anything more the member wants the team to know. */
+  note: z.string().trim().max(300).optional().nullable(),
+}).strict();
+export type ReviewReportBody = z.infer<typeof reviewReportBody>;
+
+/**
+ * A member reports somebody else's review (D-140, App Review guideline 1.2).
+ *
+ * The reporter never sees it again from now on. The review goes into the
+ * panel's queue, and once ⚙ `productPage.reviewReportsToHide` members have
+ * reported it since the team last looked, it is hidden from everyone but
+ * its writer until the team keeps it or takes it down. Reporting the same
+ * review twice is one report. A member cannot report their own.
+ */
+export async function reportReview(userId: string, itemId: string, reviewId: string, body: ReviewReportBody, now = new Date()): Promise<{ ok: true }> {
+  const review = await ReviewModel.findOne({ _id: reviewId, itemId }, { userId: 1, reports: 1, reportsSeenAt: 1, hiddenAt: 1 })
+    .lean<{ userId: string; reports?: { userId: string; at: Date }[]; reportsSeenAt?: Date | null; hiddenAt?: Date | null } | null>();
+  if (!review) throw Errors.notFound('That review');
+  if (review.userId === userId) throw Errors.validation({ reason: 'This is your own review. Edit or delete it instead.' });
+
+  const report = { userId, reason: body.reason, note: body.note?.trim() || null, at: now };
+  const added = await ReviewModel.updateOne(
+    { _id: reviewId, 'reports.userId': { $ne: userId } },
+    { $push: { reports: report }, $set: { reportedAt: now } },
+  );
+  if (added.modifiedCount === 0) return { ok: true };
+
+  const threshold = (await getConfig()).productPage.reviewReportsToHide;
+  if (threshold > 0 && !review.hiddenAt) {
+    const seen = review.reportsSeenAt?.getTime() ?? 0;
+    const open = [...(review.reports ?? []), report].filter(entry => entry.at.getTime() > seen).length;
+    if (open >= threshold) await ReviewModel.updateOne({ _id: reviewId, hiddenAt: null }, { $set: { hiddenAt: now } });
+  }
+  return { ok: true };
 }
 
 // ─── Quote ─────────────────────────────────────────────────────────────────
