@@ -36,6 +36,7 @@ describe('the website’s content (RULES P22)', () => {
       '/site/pages/about',
       '/site/pages/contact',
       '/site/pages/licenses',
+      '/site/pages/photo-credits',
       '/site/pages/invite',
       '/site/pages/coming-soon',
       '/site/seasonal',
@@ -129,6 +130,7 @@ describe('the website’s content (RULES P22)', () => {
       '/shipping-policy',
       '/delete-account',
       '/licenses',
+      '/photo-credits',
     ]);
     expect(legal.documents[0]).toMatchObject({ slug: 'privacy', summary: 'What we collect, why, and the controls you have.', icon: 'shield-check' });
     const privacy = (await get('/site/legal/privacy')).body;
@@ -186,7 +188,7 @@ describe('editing a page on the panel (RULES P22)', () => {
     expect((await admin('get', '/admin/site/pages/nothing')).status).toBe(404);
 
     const overview = (await admin('get', '/admin/site')).body;
-    expect(overview.pages).toHaveLength(12);
+    expect(overview.pages).toHaveLength(13);
     expect(overview.documents).toHaveLength(5);
     expect(overview).toMatchObject({ siteUrl: 'https://vokve.com', refresh: 'off', enquiries: { new: 0, open: 0, total: 0 } });
   });

@@ -109,7 +109,11 @@ describe('contact details and links (RULES P21)', () => {
 
     // The app's About page.
     const about = await request(app).get('/v1/app/about').set(authed(member));
-    expect(about.body).toMatchObject({ supportEmail: 'help@vokve.com', links: { website: 'https://www.vokve.com' } });
+    expect(about.body).toMatchObject({
+      supportEmail: 'help@vokve.com',
+      // The Photo credits page is the website's own (D-142): it moves with the website.
+      links: { website: 'https://www.vokve.com', photoCredits: 'https://www.vokve.com/photo-credits' },
+    });
 
     // The invite link a member shares — the trailing slash is not doubled.
     const program = await request(app).get('/v1/referrals/me').set(authed(member));

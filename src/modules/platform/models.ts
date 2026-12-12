@@ -78,6 +78,25 @@ const mediaAssetSchema = new Schema(
     /** Pixels, read from the header when it landed; null on older rows and unreadable headers. */
     width: { type: Number, default: null },
     height: { type: Number, default: null },
+    /**
+     * Who the picture is by and its open licence, read from the file when it
+     * landed (D-142, `lib/imageCredit.ts`); null for our own photos. Read
+     * again on a replacement, so it always describes the picture behind the
+     * name. The website's Photo credits page lists every one that has it.
+     */
+    credit: {
+      type: new Schema(
+        {
+          title: { type: String, default: null },
+          author: { type: String, default: null },
+          licence: { type: String, required: true },
+          licenceUrl: { type: String, default: null },
+          sourceUrl: { type: String, default: null },
+        },
+        { _id: false },
+      ),
+      default: null,
+    },
     uploadedBy: { type: String, required: true },
   },
   { timestamps: true, collection: 'media_assets' },

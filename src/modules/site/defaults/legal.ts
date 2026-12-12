@@ -29,5 +29,11 @@ export const DEFAULT_LEGAL_INDEX: z.input<typeof legalIndexEditSchema> = {
       href: '/licenses',
       icon: 'code',
     },
+    {
+      title: 'Photo credits',
+      summary: 'Who took the photos in the app that are not ours, and their licences.',
+      href: '/photo-credits',
+      icon: 'camera',
+    },
   ],
 };

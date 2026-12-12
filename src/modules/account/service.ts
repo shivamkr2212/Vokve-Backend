@@ -929,7 +929,11 @@ export async function getAbout(meta: { platform?: string; appVersion?: string; b
     updateAvailable: latest ? compareVersions(version, latest.version) < 0 : false,
     storeUrl: config.app.storeUrl[platform],
     releaseNotes: releases.map(r => ({ version: r.version, releasedAt: r.releasedAt?.toISOString() ?? null, notes: r.notes ?? null })),
-    links: config.support.links,
+    links: {
+      ...config.support.links,
+      // A page of the website itself (D-142), so it follows the website's address.
+      photoCredits: new URL('/photo-credits', config.support.links.website).toString(),
+    },
     supportEmail: config.support.email,
   });
 }

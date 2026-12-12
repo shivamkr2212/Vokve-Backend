@@ -3088,6 +3088,8 @@ export const appAboutSchema = z.object({
     privacy: z.string(),
     terms: z.string(),
     licenses: z.string(),
+    /** The website's Photo credits page (D-142): where the open-licence photos in the app are credited. */
+    photoCredits: z.string(),
     website: z.string(),
   }),
   supportEmail: z.string(),

@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { env } from '../../config/env.js';
 import { ApiError, Errors } from '../../lib/errors.js';
 import { newId } from '../../lib/ids.js';
+import { imageCredit, sameCredit, type ImageCredit } from '../../lib/imageCredit.js';
 import {
   IMAGE_TYPES,
   MAX_IMAGE_BYTES,
@@ -16,6 +17,7 @@ import {
   sniffImage,
   type ImageType,
 } from '../../lib/storage.js';
+import { refreshWebsite } from '../../lib/website.js';
 import { AuditLogModel, MediaAssetModel, MediaFolderModel } from '../platform/models.js';
 import { OrderModel, ShopBannerModel, ShopCategoryModel, ShopDepartmentModel, ShopItemModel } from '../commerce/models.js';
 import { PopupModel } from '../content/popups.models.js';
@@ -223,9 +225,20 @@ type AssetRow = {
   bytes: number;
   width?: number | null;
   height?: number | null;
+  credit?: ImageCredit | null;
   uploadedBy?: string | null;
   createdAt?: Date;
   updatedAt?: Date;
+};
+
+/**
+ * The website's Photo credits page lists every credited picture (D-142), so
+ * one landing, being replaced or going changes it. Not awaited: a folder of
+ * photos should not wait on the website, and the page re-reads within the
+ * hour whatever happens here.
+ */
+const refreshPhotoCredits = () => {
+  refreshWebsite(['site:photo-credits']).catch(() => undefined);
 };
 
 /** Whoever holds this name already, other than `exceptId`. */
@@ -292,6 +305,8 @@ export interface MediaAssetView {
   /** Pixels; null where the header was not read (older rows). */
   width: number | null;
   height: number | null;
+  /** Who it is by and its open licence, read from the file (D-142); null for our own. */
+  credit: ImageCredit | null;
   uploadedBy: string | null;
   uploadedAt: string | null;
   updatedAt: string | null;
@@ -388,6 +403,7 @@ export async function confirmMediaUpload(
     throw Errors.validation({ file: 'That file is not really a JPEG, PNG or WebP image.' });
   }
   const size = imageSize(start);
+  const credit = imageCredit(start);
   const wrongSize = sizeProblem(body.kind, size);
   if (wrongSize) {
     await deleteObject(body.key);
@@ -412,6 +428,7 @@ export async function confirmMediaUpload(
       bytes: stored.bytes,
       width: size?.width ?? null,
       height: size?.height ?? null,
+      credit,
     });
   }
 
@@ -435,8 +452,10 @@ export async function confirmMediaUpload(
       bytes: stored.bytes,
       width: size?.width ?? null,
       height: size?.height ?? null,
+      credit,
       uploadedBy: actor,
     });
+    if (credit) refreshPhotoCredits();
     return view(asset.toObject() as AssetRow);
   } catch (error) {
     if (!isDuplicateKey(error)) throw error;
@@ -506,7 +525,15 @@ function withExtension(filename: string, contentType: ImageType): string {
 async function replaceMedia(
   actor: string,
   targetId: string,
-  upload: { key: string; contentType: ImageType; bytes: number; width: number | null; height: number | null },
+  upload: {
+    key: string;
+    contentType: ImageType;
+    bytes: number;
+    width: number | null;
+    height: number | null;
+    /** The new file's own credit — null for a photo of ours, which is how a replaced one's line goes. */
+    credit: ImageCredit | null;
+  },
 ): Promise<MediaAssetView & { replaced: true; repointed: Repointed }> {
   const target = await MediaAssetModel.findById(targetId).lean<AssetRow>();
   if (!target) {
@@ -527,6 +554,7 @@ async function replaceMedia(
         bytes: upload.bytes,
         width: upload.width,
         height: upload.height,
+        credit: upload.credit,
         uploadedBy: actor,
       },
     },
@@ -541,9 +569,10 @@ async function replaceMedia(
     action: 'media.replace',
     subjectType: 'media',
     subjectId: target._id,
-    before: { filename: target.filename, url: target.url, bytes: target.bytes },
-    after: { filename, url, bytes: upload.bytes, repointed, oldObjectKept: Boolean(placed) },
+    before: { filename: target.filename, url: target.url, bytes: target.bytes, credit: target.credit ?? null },
+    after: { filename, url, bytes: upload.bytes, credit: upload.credit, repointed, oldObjectKept: Boolean(placed) },
   });
+  if (!sameCredit(target.credit, upload.credit)) refreshPhotoCredits();
 
   const after = await MediaAssetModel.findById(target._id).lean<AssetRow>();
   return { ...view(after!), replaced: true, repointed };
@@ -857,6 +886,7 @@ export async function deleteMedia(actor: string, id: string): Promise<{ deleted:
     before: { filename: asset.filename, url: asset.url, folder: asset.folder ?? '' },
     after: null,
   });
+  if (asset.credit) refreshPhotoCredits();
 
   return { deleted: true };
 }
@@ -960,6 +990,7 @@ function view(row: AssetRow): MediaAssetView {
     bytes: row.bytes,
     width: row.width ?? null,
     height: row.height ?? null,
+    credit: row.credit ?? null,
     uploadedBy: row.uploadedBy ?? null,
     uploadedAt: row.createdAt ? new Date(row.createdAt).toISOString() : null,
     updatedAt: row.updatedAt ? new Date(row.updatedAt).toISOString() : null,

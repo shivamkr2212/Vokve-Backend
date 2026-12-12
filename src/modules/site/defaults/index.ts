@@ -13,6 +13,7 @@ import { DEFAULT_HOME } from './home.js';
 import { DEFAULT_INVITE } from './invite.js';
 import { DEFAULT_LEGAL_INDEX } from './legal.js';
 import { DEFAULT_LICENSES } from './licenses.js';
+import { DEFAULT_PHOTO_CREDITS } from './photoCredits.js';
 import type { SiteDocumentInput } from './types.js';
 
 /**
@@ -30,6 +31,7 @@ export const SITE_PAGE_DEFAULTS = {
   legal: DEFAULT_LEGAL_INDEX,
   deletion: DEFAULT_DELETION,
   licenses: DEFAULT_LICENSES,
+  photoCredits: DEFAULT_PHOTO_CREDITS,
   invite: DEFAULT_INVITE,
   comingSoon: DEFAULT_COMING_SOON,
   festive: DEFAULT_FESTIVE,

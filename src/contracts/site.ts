@@ -27,7 +27,7 @@ import { z } from 'zod';
 
 /** The glyphs the website can draw (`vokve-frontend/src/components/ui/Icon.tsx`). Others draw a plain circle. */
 export const SITE_ICONS = [
-  'activity', 'badge-check', 'bell', 'building-2', 'calendar-days', 'circle-help', 'clock', 'code', 'coins',
+  'activity', 'badge-check', 'bell', 'building-2', 'calendar-days', 'camera', 'circle-help', 'clock', 'code', 'coins',
   'compass', 'database', 'download', 'droplets', 'dumbbell', 'eye', 'file-text', 'fingerprint', 'flame',
   'footprints', 'gift', 'globe', 'handshake', 'heart', 'heart-pulse', 'hourglass', 'key-round', 'leaf',
   'life-buoy', 'lock', 'mail', 'map-pin', 'medal', 'message-circle', 'package', 'phone', 'receipt', 'rocket',
@@ -719,6 +719,36 @@ export const licensesPageSchema = z.object({
   packages: z.array(z.object({ name: z.string(), version: z.string(), license: z.string(), url: z.url().nullable() })),
 });
 export const licensesEditSchema = licensesPageSchema;
+
+// ─── /site/pages/photo-credits ─────────────────────────────────────────────
+
+/**
+ * One picture in the app that is somebody else's, and the credit its licence
+ * asks for (D-142). Read from the image library, never typed: a picture
+ * carries its credit in its file, so this list is exactly the credited
+ * pictures uploaded — and a picture replaced with one of our own leaves it.
+ */
+export const sitePhotoCreditSchema = z.object({
+  imageUrl: z.string(),
+  /** What it shows in the app — the food or product it is on; the file's own name when it is on none. */
+  usedFor: z.string(),
+  title: z.string().nullable(),
+  author: z.string().nullable(),
+  licence: z.string(),
+  licenceUrl: z.string().nullable(),
+  sourceUrl: z.string().nullable(),
+});
+
+export const photoCreditsPageSchema = z.object({
+  seo: seoSchema,
+  hero: sectionHead,
+  intro: text,
+  empty: text.meta({ description: 'Shown when no picture in the app is somebody else’s.' }),
+  photos: z.array(sitePhotoCreditSchema),
+});
+
+/** The credits themselves come from the image library: only the words around them are edited. */
+export const photoCreditsEditSchema = photoCreditsPageSchema.omit({ photos: true });
 
 export const invitePageSchema = z.object({
   seo: seoSchema,

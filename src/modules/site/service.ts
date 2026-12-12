@@ -22,6 +22,8 @@ import {
   legalIndexSchema,
   licensesEditSchema,
   licensesPageSchema,
+  photoCreditsEditSchema,
+  photoCreditsPageSchema,
   siteConfigEditSchema,
   siteConfigSchema,
   siteDocumentEditSchema,
@@ -38,6 +40,9 @@ import { addDays, localDayOf, localMidnightUtc } from '../../lib/dates.js';
 import { logger } from '../../lib/logger.js';
 import { SupportFaqModel } from '../account/models.js';
 import { ChallengeDefinitionModel } from '../challenges/models.js';
+import { ShopItemModel } from '../commerce/models.js';
+import { FoodItemModel } from '../nutrition/models.js';
+import { MediaAssetModel } from '../platform/models.js';
 import { SITE_DEFAULTS_WRITTEN_AT, SITE_DOCUMENT_DEFAULTS, SITE_PAGE_DEFAULTS } from './defaults/index.js';
 import { SiteDocumentModel, SitePageModel, SiteWaitlistModel } from './models.js';
 
@@ -56,7 +61,8 @@ import { SiteDocumentModel, SitePageModel, SiteWaitlistModel } from './models.js
 // ─── The pages ─────────────────────────────────────────────────────────────
 
 export const SITE_PAGE_KEYS = [
-  'config', 'home', 'comingSoon', 'festive', 'banners', 'about', 'faq', 'contact', 'legal', 'deletion', 'licenses', 'invite',
+  'config', 'home', 'comingSoon', 'festive', 'banners', 'about', 'faq', 'contact', 'legal', 'deletion', 'licenses',
+  'photoCredits', 'invite',
 ] as const;
 export type SitePageKey = (typeof SITE_PAGE_KEYS)[number];
 
@@ -149,6 +155,13 @@ export const SITE_PAGES: Record<SitePageKey, SitePageSpec> = {
     tags: ['site:licenses'],
     schema: licensesEditSchema,
   },
+  photoCredits: {
+    label: 'Photo credits',
+    path: '/photo-credits',
+    caption: 'Who took the photos in the app that are not ours. The list fills itself from the Images page; only the words around it are edited here.',
+    tags: ['site:photo-credits'],
+    schema: photoCreditsEditSchema,
+  },
   invite: {
     label: 'Invite link',
     path: '/r/CODE',
@@ -237,7 +250,7 @@ export const CORE_DOCUMENTS = ['privacy', 'terms'] as const;
  * answers first — so the panel refuses it rather than letting it vanish.
  */
 export const RESERVED_SLUGS = new Set([
-  'about', 'faq', 'contact', 'legal', 'licenses', 'delete-account', 'r', 'api', 'icon', 'apple-icon',
+  'about', 'faq', 'contact', 'legal', 'licenses', 'photo-credits', 'delete-account', 'r', 'api', 'icon', 'apple-icon',
   'opengraph-image', 'sitemap', 'sitemap.xml', 'robots', 'robots.txt', 'manifest', 'manifest.webmanifest',
   'index', 'home', 'not-found', 'error', 'favicon.ico', 'static', 'public', 'assets', 'admin', 'login', 'app',
   'coming-soon', 'waitlist',
@@ -568,6 +581,51 @@ async function servedFaqPage() {
   return faqPageSchema.parse({ ...content, items: await activeFaqs() });
 }
 
+/**
+ * Every picture in the image library that carries a credit (D-142), named
+ * by what it shows in the app. The credit is read from the file when it
+ * lands and again when it is replaced, so this is never typed and never
+ * stale: a photo swapped for one of ours has no credit and is not here.
+ */
+async function photoCredits(): Promise<z.infer<typeof photoCreditsPageSchema>['photos']> {
+  const assets = await MediaAssetModel.find({ credit: { $ne: null } }, { url: 1, filename: 1, credit: 1 })
+    .lean<{ url: string; filename: string; credit: { title?: string | null; author?: string | null; licence: string; licenceUrl?: string | null; sourceUrl?: string | null } }[]>();
+  if (assets.length === 0) return [];
+  const urls = assets.map(asset => asset.url);
+  const [foods, products] = await Promise.all([
+    FoodItemModel.find({ imageUrl: { $in: urls } }, { name: 1, imageUrl: 1, active: 1 }).lean<{ name: string; imageUrl: string; active?: boolean }[]>(),
+    ShopItemModel.find({ $or: [{ imageUrl: { $in: urls } }, { images: { $in: urls } }] }, { title: 1, imageUrl: 1, images: 1 })
+      .lean<{ title: string; imageUrl?: string | null; images?: string[] }[]>(),
+  ]);
+  const shows = new Map<string, string[]>();
+  const add = (url: string | null | undefined, name: string) => {
+    if (!url) return;
+    const names = shows.get(url) ?? [];
+    if (!names.includes(name)) names.push(name);
+    shows.set(url, names);
+  };
+  for (const food of foods.sort((a, b) => Number(b.active !== false) - Number(a.active !== false))) add(food.imageUrl, food.name);
+  for (const product of products) for (const url of new Set([product.imageUrl, ...(product.images ?? [])])) add(url, product.title);
+
+  return assets
+    .map(asset => ({
+      imageUrl: asset.url,
+      usedFor: shows.get(asset.url)?.join(', ') ?? asset.filename,
+      title: asset.credit.title ?? null,
+      author: asset.credit.author ?? null,
+      licence: asset.credit.licence,
+      licenceUrl: asset.credit.licenceUrl ?? null,
+      sourceUrl: asset.credit.sourceUrl ?? null,
+    }))
+    .sort((a, b) => a.usedFor.localeCompare(b.usedFor, 'en', { sensitivity: 'base' }));
+}
+
+/** The words get their tokens; the credits, which are other people's words, are left exactly as they came. */
+async function servedPhotoCredits(tokens: Record<string, string>) {
+  const { content } = await loadPage('photoCredits');
+  return photoCreditsPageSchema.parse({ ...fillTokens(content, tokens), photos: await photoCredits() });
+}
+
 async function servedDeletion() {
   const { content } = await loadPage('deletion');
   return deletionGuideSchema.parse({ ...content, graceDays: (await getConfig()).account.deletionGraceDays });
@@ -746,6 +804,8 @@ export async function servePage(key: SitePageKey): Promise<unknown> {
       return fillTokens(contactPageSchema.parse((await loadPage('contact')).content), tokens);
     case 'licenses':
       return fillTokens(licensesPageSchema.parse((await loadPage('licenses')).content), tokens);
+    case 'photoCredits':
+      return servedPhotoCredits(tokens);
     case 'invite':
       return fillTokens(invitePageSchema.parse((await loadPage('invite')).content), tokens);
   }

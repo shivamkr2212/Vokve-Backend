@@ -1,10 +1,11 @@
 import request from 'supertest';
-import { describe, expect, it, beforeEach, afterEach } from 'vitest';
+import { describe, expect, it, beforeEach, afterEach, vi } from 'vitest';
 import { env } from '../src/config/env.js';
 import { imageSize, setStorageClient } from '../src/lib/storage.js';
 import { MediaAssetModel, MediaFolderModel } from '../src/modules/platform/models.js';
 import { OrderModel, ShopItemModel } from '../src/modules/commerce/models.js';
 import { PopupModel } from '../src/modules/content/popups.models.js';
+import { FoodItemModel } from '../src/modules/nutrition/models.js';
 import { resetMediaNamesForTests } from '../src/modules/admin/media.service.js';
 import { app } from './helpers.js';
 
@@ -549,5 +550,93 @@ describe('the size a picture has to be', () => {
     expect(refused.status).toBe(422);
     expect((await MediaAssetModel.findById(old.body.id).lean())?.url).toBe(old.body.url);
     expect(deleted).toEqual(['shop/new.png']);
+  });
+});
+
+/**
+ * A photo shared under an open licence carries its credit in its own file
+ * (D-142): the library reads it as the picture lands, the website's Photo
+ * credits page lists it by what it shows, and a photo of ours put behind
+ * the same name has none — so its line goes without anyone remembering to
+ * take it off.
+ */
+describe('a photo that carries its credit', () => {
+  const credited = Buffer.concat([
+    JPEG_START,
+    Buffer.from([0xff, 0xe1, 0x04, 0x00]),
+    Buffer.from('http://ns.adobe.com/xap/1.0/\0', 'latin1'),
+    Buffer.from(
+      `<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">` +
+        `<rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:cc="http://creativecommons.org/ns#">` +
+        `<dc:title><rdf:Alt><rdf:li xml:lang="x-default">Poha, a snack</rdf:li></rdf:Alt></dc:title>` +
+        `<dc:rights><rdf:Alt><rdf:li xml:lang="x-default">CC BY 2.0</rdf:li></rdf:Alt></dc:rights>` +
+        `<cc:license rdf:resource="https://creativecommons.org/licenses/by/2.0/"/>` +
+        `<cc:attributionName>rovingI</cc:attributionName>` +
+        `<cc:attributionURL rdf:resource="https://commons.wikimedia.org/wiki/File:Poha.jpg"/>` +
+        `</rdf:Description></rdf:RDF></x:xmpmeta>`,
+      'utf8',
+    ),
+  ]);
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    env.SITE_REVALIDATE_URL = undefined;
+    env.SITE_REVALIDATE_SECRET = undefined;
+  });
+
+  it('keeps the credit as it lands, lists it by the food it is on, and drops it when a photo of ours replaces it', async () => {
+    env.SITE_REVALIDATE_URL = 'https://vokve.test/api/revalidate';
+    env.SITE_REVALIDATE_SECRET = 'site-secret-site-secret';
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('{}', { status: 200 }));
+
+    start = credited;
+    const photo = await confirm({ key: 'food/poha.jpg', kind: 'food', filename: 'food-poha.jpg', folder: 'Foods' });
+    expect(photo.status).toBe(201);
+    expect(photo.body.credit).toEqual({
+      title: 'Poha, a snack',
+      author: 'rovingI',
+      licence: 'CC BY 2.0',
+      licenceUrl: 'https://creativecommons.org/licenses/by/2.0/',
+      sourceUrl: 'https://commons.wikimedia.org/wiki/File:Poha.jpg',
+    });
+    await FoodItemModel.create({ _id: 'food_poha', name: 'Poha', portion: '1 plate', calories: 250, imageUrl: photo.body.url });
+
+    // A photo with no credit in it is not on the page.
+    start = JPEG_START;
+    const ours = await confirm({ key: 'food/upma.jpg', kind: 'food', filename: 'food-upma.jpg' });
+    expect(ours.body.credit).toBeNull();
+
+    const page = await request(app).get('/v1/site/pages/photo-credits');
+    expect(page.status).toBe(200);
+    expect(page.body.photos).toEqual([
+      {
+        imageUrl: photo.body.url,
+        usedFor: 'Poha',
+        title: 'Poha, a snack',
+        author: 'rovingI',
+        licence: 'CC BY 2.0',
+        licenceUrl: 'https://creativecommons.org/licenses/by/2.0/',
+        sourceUrl: 'https://commons.wikimedia.org/wiki/File:Poha.jpg',
+      },
+    ]);
+    expect(page.body.hero.title).toBe('Photo credits');
+    const tagsSent = fetchSpy.mock.calls.map(call => JSON.parse(String(call[1]!.body)).tags);
+    expect(tagsSent).toEqual([['site:photo-credits']]);
+
+    // Our own photo put behind the same name: the food moves to it, the credit goes.
+    start = JPEG_START;
+    const replaced = await confirm({ key: 'food/poha-own.jpg', kind: 'food', filename: 'IMG_2041.jpg', replace: photo.body.id });
+    expect(replaced.status).toBe(201);
+    expect(replaced.body).toMatchObject({ filename: 'food-poha.jpg', credit: null });
+    expect((await FoodItemModel.findById('food_poha').lean())?.imageUrl).toBe(replaced.body.url);
+    expect((await request(app).get('/v1/site/pages/photo-credits')).body.photos).toEqual([]);
+    expect(fetchSpy.mock.calls.map(call => JSON.parse(String(call[1]!.body)).tags)).toEqual([['site:photo-credits'], ['site:photo-credits']]);
+  });
+
+  it('names a credited photo on no food by its file', async () => {
+    start = credited;
+    await confirm({ key: 'food/spare.jpg', kind: 'food', filename: 'food-spare.jpg' });
+    const page = await request(app).get('/v1/site/pages/photo-credits');
+    expect(page.body.photos.map((photo: { usedFor: string }) => photo.usedFor)).toEqual(['food-spare.jpg']);
   });
 });

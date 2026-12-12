@@ -69,6 +69,7 @@ export const DEFAULT_SITE_CONFIG: z.input<typeof siteConfigEditSchema> = {
           { label: 'Contact', href: '/contact' },
           { label: 'Help & FAQ', href: '/faq' },
           { label: 'Open-source licences', href: '/licenses' },
+          { label: 'Photo credits', href: '/photo-credits' },
         ],
       },
       {

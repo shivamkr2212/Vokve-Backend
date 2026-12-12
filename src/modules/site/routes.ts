@@ -23,6 +23,7 @@ const SERVED: Record<string, SitePageKey> = {
   '/site/pages/about': 'about',
   '/site/pages/contact': 'contact',
   '/site/pages/licenses': 'licenses',
+  '/site/pages/photo-credits': 'photoCredits',
   '/site/pages/invite': 'invite',
   '/site/pages/coming-soon': 'comingSoon',
   '/site/faqs': 'faq',
