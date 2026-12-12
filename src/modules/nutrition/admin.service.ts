@@ -691,6 +691,11 @@ export async function adminImportFoods(
       portion: row.portion,
       emoji: row.emoji,
       ...(imageUrl === undefined ? {} : { imageUrl }),
+      // Which diets it suits (N12): a sheet's Food type column. Absent keeps
+      // what the food has — a new one then suits everyone — and was dropped
+      // here until D-141, so every imported meat dish was offered to
+      // vegetarians until somebody ticked it by hand.
+      ...(row.dietTypes === undefined ? {} : { dietTypes: row.dietTypes }),
       calories: row.calories,
       proteinG: row.proteinG,
       carbsG: row.carbsG,

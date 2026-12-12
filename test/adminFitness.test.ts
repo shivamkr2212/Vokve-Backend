@@ -300,6 +300,40 @@ describe('admin: importing the food library from a sheet (RULES N8)', () => {
     expect(poha).toMatchObject({ calories: 260, imageUrl: 'https://cdn.vokve.test/food/poha.jpg' });
   });
 
+  it('writes the diets a sheet row says it suits, and a row without them keeps what the food has (D-141)', async () => {
+    await seed();
+    const sheet = [
+      { line: 2, name: 'Sheet Chicken Curry', portion: '1 bowl (200 g)', calories: 260, dietTypes: ['non_vegetarian'] },
+      { line: 3, name: 'Sheet Egg Bhurji', portion: '1 plate', calories: 210, dietTypes: ['eggetarian', 'non_vegetarian'] },
+      { line: 4, name: 'Sheet Sprouts Chaat', portion: '1 bowl', calories: 150, dietTypes: [] },
+    ];
+    const written = await request(app).post('/v1/admin/foods/import').set(ADMIN).send({ rows: sheet });
+    expect(written.body).toMatchObject({ created: 3, failed: [] });
+    const tagsOf = async (name: string) => (await FoodItemModel.findOne({ ownerUserId: null, name }).lean())?.dietTypes;
+    // These tags are what keeps the curry away from a vegetarian (N12).
+    expect(await tagsOf('Sheet Chicken Curry')).toEqual(['non_vegetarian']);
+    expect(await tagsOf('Sheet Egg Bhurji')).toEqual(['eggetarian', 'non_vegetarian']);
+    expect(await tagsOf('Sheet Sprouts Chaat')).toEqual([]);
+
+    // A later sheet with no Food type corrects the figures and keeps the tag.
+    const again = await request(app)
+      .post('/v1/admin/foods/import')
+      .set(ADMIN)
+      .send({ rows: [{ line: 2, name: 'Sheet Chicken Curry', portion: '1 bowl (200 g)', calories: 270 }] });
+    expect(again.body).toMatchObject({ updated: 1, failed: [] });
+    expect(await FoodItemModel.findOne({ ownerUserId: null, name: 'Sheet Chicken Curry' }).lean()).toMatchObject({
+      calories: 270,
+      dietTypes: ['non_vegetarian'],
+    });
+
+    // A diet the app does not know is refused before anything is written.
+    const bad = await request(app)
+      .post('/v1/admin/foods/import')
+      .set(ADMIN)
+      .send({ rows: [{ line: 2, name: 'Sheet Fish Fry', portion: '1 plate', calories: 300, dietTypes: ['pescatarian'] }] });
+    expect(bad.status).toBe(422);
+  });
+
   it('deletes a food outright, and leaves what members ate alone', async () => {
     await seed();
     const created = await request(app)
