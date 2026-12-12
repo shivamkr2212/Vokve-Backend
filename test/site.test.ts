@@ -105,7 +105,41 @@ describe('the website’s content (RULES P22)', () => {
 
     const rewards = (await get('/site/legal/rewards-policy')).body;
     expect(JSON.stringify(rewards)).toContain('up to 300 coins a day');
-    expect(JSON.stringify(rewards)).not.toMatch(/\{\{(dailyCoinCap|coinExpiryDays|coinValue)\}\}/);
+    // The server's figures are all filled; only the website's contact tokens ({{email}}) are left.
+    const serverToken = /\{\{(dailyCoinCap|coinExpiryDays|coinValue|stepCoins|stepUnit|workoutCoins|workoutMinMinutes|workoutCoinCap|streakMilestones|leaderboardPrizes|dailyStepsChallenge|dailyStepsChallengeReward)\}\}/;
+    expect(JSON.stringify(rewards)).not.toMatch(serverToken);
+    // Every amount in the earning table is the config's, not words typed once.
+    const earning = JSON.stringify(rewards);
+    expect(earning).toContain('0.095 coins for every 100 verified steps');
+    expect(earning).toContain('100 coins for a finished workout of 10 minutes or more, up to 100 coins a day');
+    expect(earning).toContain('50 coins at 7 days, 150 at 15, 300 at 30, 1,000 at 90 and 2,000 at 180');
+    expect(earning).toContain('5,000 coins for 1st, 3,000 for 2nd–3rd and 1,000 for 4th–10th, plus any prizes shown');
+
+    // The hero card names the easiest daily steps challenge and what it pays today.
+    const tenK = await ChallengeDefinitionModel.findOne({ active: true, cadence: 'daily', metric: 'steps' }).sort({ goal: 1 }).lean();
+    expect(home.hero.scene.challenge).toMatchObject({ title: tenK!.title, reward: `+${tenK!.rewardCoins.toLocaleString('en-IN')} coins` });
+    expect(JSON.stringify(home)).not.toMatch(serverToken);
+
+    // A rebalance on the panel reaches the policy without anyone editing it.
+    const rebalanced = await admin('put', '/admin/config').send({
+      set: {
+        'coins.streakMilestones': [
+          { days: 7, coins: 15 },
+          { days: 30, coins: 60 },
+        ],
+        'leaderboard.tiers': [
+          { fromRank: 1, toRank: 1, coins: 100, perks: [], label: '1st Place' },
+          { fromRank: 2, toRank: 3, coins: 60, perks: [], label: 'Top 3' },
+          { fromRank: 4, toRank: 10, coins: 30, perks: [], label: 'Top 10' },
+        ],
+      },
+    });
+    expect(rebalanced.status).toBe(200);
+    await ChallengeDefinitionModel.updateOne({ _id: tenK!._id }, { $set: { rewardCoins: 10 } });
+    const policyNow = JSON.stringify((await get('/site/legal/rewards-policy')).body);
+    expect(policyNow).toContain('15 coins at 7 days and 60 at 30');
+    expect(policyNow).toContain('100 coins for 1st, 60 for 2nd–3rd and 30 for 4th–10th');
+    expect((await get('/site/pages/home')).body.hero.scene.challenge.reward).toBe('+10 coins');
 
     // Change the config and the words follow, and the whole site is asked to re-read.
     env.SITE_REVALIDATE_URL = 'https://vokve.test/api/revalidate';

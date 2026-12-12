@@ -50,7 +50,7 @@ export const DEFAULT_HOME: z.input<typeof homeEditSchema> = {
         { icon: 'flame', value: '342', label: 'kcal' },
       ],
       streak: { value: '12', label: 'day streak' },
-      challenge: { title: '10K Steps Challenge', progress: 0.84, reward: '+200 coins' },
+      challenge: { title: '{{dailyStepsChallenge}}', progress: 0.84, reward: '+{{dailyStepsChallengeReward}} coins' },
       rank: { value: '#3', label: 'this week' },
       coin: { value: '+7.98', label: 'coins' },
     },

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
+import type { AppConfig } from '../../config/defaults.js';
 import { getConfig } from '../../config/remote.js';
 import {
   HOME_SECTION_ANCHORS,
@@ -351,16 +352,71 @@ async function runningChallenges() {
   return rows.filter(row => !row.endsOn || row.endsOn >= today);
 }
 
+/** ["a", "b", "c"] → "a, b and c". */
+function joinWithAnd(parts: string[]): string {
+  if (parts.length <= 1) return parts[0] ?? '';
+  return `${parts.slice(0, -1).join(', ')} and ${parts[parts.length - 1]}`;
+}
+
+/** 1 → "1st", 2 → "2nd", 11 → "11th", 23 → "23rd". */
+function ordinal(n: number): string {
+  const tens = n % 100;
+  if (tens >= 11 && tens <= 13) return `${n}th`;
+  switch (n % 10) {
+    case 1:
+      return `${n}st`;
+    case 2:
+      return `${n}nd`;
+    case 3:
+      return `${n}rd`;
+    default:
+      return `${n}th`;
+  }
+}
+
+/** "15 coins at 7 days, 30 at 15, … and 300 at 180" — ⚙ `coins.streakMilestones`. */
+function streakMilestoneWords(milestones: AppConfig['coins']['streakMilestones']): string {
+  const paying = milestones.filter(m => m.coins > 0).sort((a, b) => a.days - b.days);
+  if (paying.length === 0) return 'None at the moment';
+  return joinWithAnd(paying.map((m, i) => (i === 0 ? `${grouped(m.coins)} coins at ${m.days} days` : `${grouped(m.coins)} at ${m.days}`)));
+}
+
+/** "100 coins for 1st, 60 for 2nd–3rd and 30 for 4th–10th" — ⚙ `leaderboard.tiers`. */
+function leaderboardPrizeWords(tiers: AppConfig['leaderboard']['tiers']): string {
+  const paying = tiers.filter(t => t.coins > 0).sort((a, b) => a.fromRank - b.fromRank);
+  if (paying.length === 0) return 'No coin prizes at the moment';
+  const places = (t: (typeof paying)[number]) =>
+    t.fromRank === t.toRank ? ordinal(t.fromRank) : `${ordinal(t.fromRank)}–${ordinal(t.toRank)}`;
+  return joinWithAnd(paying.map((t, i) => `${grouped(t.coins)}${i === 0 ? ' coins' : ''} for ${places(t)}`));
+}
+
+/**
+ * The challenge the home page's hero card shows: the easiest running daily
+ * steps challenge, with what it pays today. Without one the card falls back
+ * to what 10,000 steps earn on their own, which is still true.
+ */
+async function heroChallenge(coins: AppConfig['coins'], running: Awaited<ReturnType<typeof runningChallenges>>) {
+  const daily = running
+    .filter(row => row.cadence === 'daily' && row.metric === 'steps')
+    .sort((a, b) => a.goal - b.goal)[0];
+  if (daily) return { title: daily.title, reward: grouped(daily.rewardCoins) };
+  const tenThousand = Math.round((10_000 / coins.steps.unitSteps) * coins.steps.coinsPerUnit * 100) / 100;
+  return { title: 'Walk 10,000 steps', reward: grouped(tenThousand) };
+}
+
 /**
  * Figures the server knows and fills in on the way out, so the words cannot
  * drift from what the app does: change ⚙ `account.deletionGraceDays` and
- * every "14 days" on the site changes with it.
+ * every "14 days" on the site changes with it — and the same for every coin
+ * amount the Coins & Fair Play policy and the home page state.
  */
 export async function configTokens(): Promise<Record<string, string>> {
   const config = await getConfig();
   const { coins, commerce } = config;
   const min = commerce.deliveryDaysMin;
   const max = commerce.deliveryDaysMax;
+  const running = await runningChallenges();
+  const hero = await heroChallenge(coins, running);
   return {
     graceDays: String(config.account.deletionGraceDays),
     coinValue: rupees(commerce.coinValuePaise),
@@ -374,7 +430,16 @@ export async function configTokens(): Promise<Record<string, string>> {
     returnWindowDays: String(commerce.returnWindowDays),
     shippingFee: rupees(commerce.shippingFeePaise),
     freeShippingAbove: rupees(commerce.freeShippingAbovePaise),
-    challengeCount: String((await runningChallenges()).length),
+    challengeCount: String(running.length),
+    stepCoins: coins.steps.coinsPerUnit.toLocaleString('en-IN', { maximumFractionDigits: 3 }),
+    stepUnit: grouped(coins.steps.unitSteps),
+    workoutCoins: grouped(coins.workout),
+    workoutMinMinutes: String(coins.workoutMinMinutes),
+    workoutCoinCap: grouped(coins.sourceCaps.workout ?? coins.dailyCap),
+    streakMilestones: streakMilestoneWords(coins.streakMilestones),
+    leaderboardPrizes: leaderboardPrizeWords(config.leaderboard.tiers),
+    dailyStepsChallenge: hero.title,
+    dailyStepsChallengeReward: hero.reward,
   };
 }
 
