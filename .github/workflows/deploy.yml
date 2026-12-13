@@ -29,3 +29,4 @@ jobs:
             npm ci
             NODE_OPTIONS="--max-old-space-size=2048" npm run build
             pm2 reload vokve-api-3003 --update-env
+            pm2 reload vokve-worker --update-env || pm2 start dist/worker.js --name vokve-worker --kill-timeout 60000 --update-env
