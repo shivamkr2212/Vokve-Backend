@@ -89,6 +89,18 @@ describe('memo: reads every member shares', () => {
     expect(loads.slice(4)).toEqual(['a', 'a']);
   });
 
+  it('runs a loader that hands back a query once, however many callers share it', async () => {
+    setMemoEnabled(true);
+    const memo = new Memo<number>('probe-thenable', 60_000);
+    let runs = 0;
+    // What a Mongoose query is: a thenable that runs again on every `then`.
+    const query = { then: (ok: (value: number) => void) => ok(++runs) } as unknown as Promise<number>;
+    const answers = await Promise.all([memo.get('q', () => query), memo.get('q', () => query), memo.get('q', () => query)]);
+    expect(answers).toEqual([1, 1, 1]);
+    expect(await memo.get('q', () => query)).toBe(1);
+    expect(runs).toBe(1);
+  });
+
   it('reads the remote config once for a burst of callers, and never puts back what an admin write replaced', async () => {
     invalidateConfig();
     const find = vi.spyOn(AppConfigModel, 'find');
@@ -213,6 +225,55 @@ describe("what the app reads, kept a few seconds", () => {
 
     // A product that is not there is not kept as missing.
     expect((await request(app).get('/v1/shop/items/not-yet').set(authed(session))).status).toBe(404);
+  });
+});
+
+describe("a product's page, shared between members", () => {
+  type Shelf = { id: string; price: number }[];
+  type Page = { offers: { id: string }[]; similar: Shelf; recentlyViewed: Shelf };
+
+  it('keeps what every member sees, never what one member sees, and starts and ends banners on time', async () => {
+    setMemoEnabled(true);
+    const asha = await signUpAndRegister();
+    const ravi = await signUpAndRegister();
+    const page = async (session: Session, itemId: string): Promise<Page> => {
+      const res = await request(app).get(`/v1/shop/items/${itemId}/related`).set(authed(session));
+      expect(res.status).toBe(200);
+      return res.body as Page;
+    };
+
+    const soon = new Date(Date.now() + 2_000);
+    const made = await request(app).post('/v1/admin/shop/banners').set(ADMIN).send({ name: 'Flash', kind: 'offer', title: 'Midnight sale', endsAt: soon.toISOString() });
+    expect(made.status).toBe(201);
+    const flash = made.body.banner.id as string;
+
+    await page(asha, 'hoodie');
+    const first = await page(asha, 'tee');
+    expect(first.offers.map(row => row.id)).toContain(flash);
+    expect(first.recentlyViewed.map(row => row.id)).toEqual(['hoodie']);
+    expect(first.similar.length).toBeGreaterThan(0);
+    const neighbour = first.similar[0];
+
+    // Written behind the app's back: the shared shelf is still the kept one.
+    await ShopItemModel.updateOne({ _id: neighbour.id }, { $set: { price: neighbour.price + 100 } });
+    const second = await page(ravi, 'tee');
+    expect(second.similar).toEqual(first.similar);
+    // But what one member looked at is theirs alone, and read every time.
+    expect(second.recentlyViewed).toEqual([]);
+
+    // The banner ends on its time, not when the kept copy runs out.
+    const { relatedFor } = await import('../src/modules/commerce/related.service.js');
+    const after = await relatedFor('tee', ravi.userId, new Date(soon.getTime() + 1_000));
+    expect(after.offers.map(row => row.id)).not.toContain(flash);
+
+    // Any write on the panel drops the kept shelves.
+    const edit = await request(app).put(`/v1/admin/shop/items/${neighbour.id}`).set(ADMIN).send({ price: neighbour.price + 5_000, note: 'Sale price' });
+    expect(edit.status).toBe(200);
+    const fresh = await page(ravi, 'tee');
+    expect(fresh.similar.find(row => row.id === neighbour.id)?.price).toBe(neighbour.price + 5_000);
+
+    // A product that is not there is not kept as missing.
+    expect((await request(app).get('/v1/shop/items/not-yet/related').set(authed(asha))).status).toBe(404);
   });
 });
 

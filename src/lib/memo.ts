@@ -46,7 +46,10 @@ export class Memo<T> {
       this.entries.set(key, hit);
       return hit.value;
     }
-    const entry = { expiresAt: now + this.ttlMs, value: load() };
+    // As a real promise: a loader handing back a query (a thenable that
+    // runs again on every `then`) would otherwise be run once per caller —
+    // and Mongoose refuses a query run twice.
+    const entry = { expiresAt: now + this.ttlMs, value: Promise.resolve(load()) };
     this.entries.delete(key);
     this.entries.set(key, entry);
     entry.value.catch(() => {

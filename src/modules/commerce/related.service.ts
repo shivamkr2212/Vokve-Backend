@@ -11,6 +11,7 @@ import {
   type ShopItem,
 } from '../../contracts/index.js';
 import { Errors } from '../../lib/errors.js';
+import { Memo } from '../../lib/memo.js';
 import { normaliseSections, sectionTitle } from '../../lib/sections.js';
 import { OrderModel, ShopBannerModel, ShopItemModel, ShopItemViewModel } from './models.js';
 import { productPageAds } from './ads.service.js';
@@ -175,7 +176,13 @@ type BannerRow = {
   departments?: string[];
   categories?: string[];
   items?: string[];
+  startsAt?: Date | null;
+  endsAt?: Date | null;
 };
+
+/** Whether a banner's dates take in `now`: started (or never set to), not yet ended. */
+const showingAt = (row: BannerRow, now: Date): boolean =>
+  (!row.startsAt || row.startsAt <= now) && (!row.endsAt || row.endsAt > now);
 
 const toBanner = (row: BannerRow): ShopBanner => ({
   id: row._id,
@@ -193,6 +200,48 @@ const toBanner = (row: BannerRow): ShopBanner => ({
 const BANNERS_PER_ROW = 8;
 
 /**
+ * What a product's page shows every member alike (D-143): the product, its
+ * similar and bought-with shelves as they are now, and where it is listed.
+ * A sale sends everyone to the same few pages, and this was most of each
+ * page's reads.
+ */
+type SharedShelves = {
+  item: ItemFacts;
+  similar: string[];
+  moreForYou: string[];
+  loaded: ReadonlyMap<string, ShopItem>;
+  shelves: Set<string>;
+  inDepartments: Set<string>;
+};
+
+/**
+ * Kept 15 seconds, like the product itself (RULES R28), and dropped by any
+ * write on the panel. A missing product is not kept: the throw goes out.
+ */
+const sharedShelves = new Memo<SharedShelves>('product-shelves', 15_000, 1000);
+
+/**
+ * The offer and promotion banners not yet over, read once a window for all
+ * products; which of them are showing is decided per request, against the
+ * clock, so one that ends or starts inside the window does so on time.
+ */
+const pageBanners = new Memo<BannerRow[]>('product-page-banners', 15_000, 1);
+
+async function readSharedShelves(itemId: string, wantsShelves: boolean, wantsMore: boolean, limit: number): Promise<SharedShelves> {
+  const item = await ShopItemModel.findOne({ _id: itemId, active: true }, FACTS).lean<ItemFacts | null>();
+  if (!item) throw Errors.notFound('That item');
+  const departments = await departmentOfShelf();
+  const shelves = new Set(placementsOf(item).map(place => place.category));
+  const inDepartments = new Set([...shelves].map(shelf => departments.get(shelf)).filter((d): d is string => Boolean(d)));
+  const similar = wantsShelves ? await similarTo(item, departments, limit) : [];
+  // No product on two of the three recommendation shelves: similar first,
+  // then bought-with, then picked-for-you, each skipping what came before.
+  const moreForYou = wantsMore ? await boughtWith(item, departments, new Set(similar), limit) : [];
+  const loaded = await shopItemsById([...similar, ...moreForYou]);
+  return { item, similar, moreForYou, loaded, shelves, inDepartments };
+}
+
+/**
  * Everything a product page draws under the item, for one member — and
  * the open itself, noted for their "Recently viewed" and the panel's view
  * counts.
@@ -200,31 +249,32 @@ const BANNERS_PER_ROW = 8;
 export async function relatedFor(itemId: string, userId: string, now = new Date()): Promise<ProductRelated> {
   const config = await getConfig();
   const page = config.productPage;
-  const item = await ShopItemModel.findOne({ _id: itemId, active: true }, FACTS).lean<ItemFacts | null>();
-  if (!item) throw Errors.notFound('That item');
-
   const sections = productPageLayoutOf(config);
   const on = new Set(sections.map(section => section.id));
   const limit = page.shelfLimit;
-  const departments = await departmentOfShelf();
-  const shelves = new Set(placementsOf(item).map(place => place.category));
-  const inDepartments = new Set([...shelves].map(shelf => departments.get(shelf)).filter((d): d is string => Boolean(d)));
+  const wantsShelves = on.has('similar') || on.has('moreForYou') || on.has('recommended');
+  const wantsMore = on.has('moreForYou');
   const since = new Date(now.getTime() - page.recentlyViewedDays * 24 * 3600 * 1000);
 
-  const wantsShelves = on.has('similar') || on.has('moreForYou') || on.has('recommended');
-  const [similar, banners, suggestions, viewed] = await Promise.all([
-    wantsShelves ? similarTo(item, departments, limit) : Promise.resolve([]),
+  // The product first: one that is not there is a 404 before anything of
+  // the member's is read or written.
+  const shared = await sharedShelves.get(`${itemId}|${wantsShelves ? 1 : 0}|${wantsMore ? 1 : 0}|${limit}`, () =>
+    readSharedShelves(itemId, wantsShelves, wantsMore, limit),
+  );
+  const { similar, moreForYou, shelves, inDepartments } = shared;
+
+  const [banners, suggestions, viewed] = await Promise.all([
     on.has('offers') || on.has('promotions')
-      ? ShopBannerModel.find({
-          enabled: true,
-          kind: { $in: ['offer', 'promotion'] },
-          $and: [
-            { $or: [{ startsAt: null }, { startsAt: { $lte: now } }] },
-            { $or: [{ endsAt: null }, { endsAt: { $gt: now } }] },
-          ],
-        })
-          .sort({ priority: -1, createdAt: -1 })
-          .lean<BannerRow[]>()
+      ? pageBanners.get('all', () =>
+          ShopBannerModel.find({
+            enabled: true,
+            kind: { $in: ['offer', 'promotion'] },
+            $or: [{ endsAt: null }, { endsAt: { $gt: now } }],
+          })
+            .sort({ priority: -1, createdAt: -1 })
+            .lean<BannerRow[]>()
+            .exec(),
+        )
       : Promise.resolve([] as BannerRow[]),
     on.has('recommended') ? suggestShopItems(userId) : Promise.resolve({ data: [] }),
     on.has('recentlyViewed')
@@ -233,18 +283,8 @@ export async function relatedFor(itemId: string, userId: string, now = new Date(
           .limit(limit * 2)
           .lean<{ itemId: string }[]>()
       : Promise.resolve([]),
-    // The open itself — after the reads above were started, and this item
-    // is left out of its own "Recently viewed" either way.
-    ShopItemViewModel.updateOne(
-      { _id: `${userId}:${itemId}` },
-      { $set: { userId, itemId, viewedAt: now }, $inc: { views: 1 } },
-      { upsert: true },
-    ),
   ]);
 
-  // No product on two of the three recommendation shelves: similar first,
-  // then bought-with, then picked-for-you, each skipping what came before.
-  const moreForYou = on.has('moreForYou') ? await boughtWith(item, departments, new Set(similar), limit) : [];
   const shown = new Set([itemId, ...similar, ...moreForYou]);
   const recommended = suggestions.data
     .map(entry => entry.itemId)
@@ -252,15 +292,26 @@ export async function relatedFor(itemId: string, userId: string, now = new Date(
     .slice(0, limit);
   const recent = viewed.map(row => row.itemId);
 
-  const loaded = await shopItemsById([...similar, ...moreForYou, ...recommended, ...recent]);
+  // Only this member's products are read here; the shared shelves came loaded.
+  const theirs = [...new Set([...recommended, ...recent])].filter(id => !shared.loaded.has(id));
+  const [mine, sponsored] = await Promise.all([
+    theirs.length > 0 ? shopItemsById(theirs) : Promise.resolve(new Map<string, ShopItem>()),
+    on.has('ads') ? productPageAds(itemId, shelves, inDepartments, now) : Promise.resolve(null),
+    // The open itself, for "Recently viewed" and the panel's view counts —
+    // read above before this write, so the item is never in its own list.
+    ShopItemViewModel.updateOne(
+      { _id: `${userId}:${itemId}` },
+      { $set: { userId, itemId, viewedAt: now }, $inc: { views: 1 } },
+      { upsert: true },
+    ),
+  ]);
   const items = (ids: string[], max = limit): ShopItem[] =>
     ids
-      .map(id => loaded.get(id))
+      .map(id => shared.loaded.get(id) ?? mine.get(id))
       .filter((entry): entry is ShopItem => Boolean(entry))
       .slice(0, max);
 
-  const sponsored = on.has('ads') ? await productPageAds(itemId, shelves, inDepartments, now) : null;
-  const fitting = banners.filter(row => bannerFits(row, itemId, shelves, inDepartments));
+  const fitting = banners.filter(row => showingAt(row, now) && bannerFits(row, itemId, shelves, inDepartments));
   const offers = on.has('offers') ? fitting.filter(row => row.kind === 'offer').slice(0, BANNERS_PER_ROW) : [];
   const promotions = on.has('promotions') ? fitting.filter(row => row.kind === 'promotion').slice(0, BANNERS_PER_ROW) : [];
   // Counted, and written with the next batch (D-143): the sale's banner is

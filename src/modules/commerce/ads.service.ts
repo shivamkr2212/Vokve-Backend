@@ -1,5 +1,6 @@
 import { getConfig } from '../../config/remote.js';
 import { countLater } from '../../lib/counters.js';
+import { Memo } from '../../lib/memo.js';
 import { shopAdSchema, shopAdsSchema, type ShopAd, type ShopAdPlacement, type ShopAds, type ShopItem } from '../../contracts/index.js';
 import { ShopBannerModel } from './models.js';
 import { shopItemsById } from './service.js';
@@ -32,21 +33,31 @@ type AdRow = {
   departments?: string[];
   categories?: string[];
   items?: string[];
+  startsAt?: Date | null;
+  endsAt?: Date | null;
 };
+
+/**
+ * One place's ads not yet over, read once a window (D-143, RULES R28) and
+ * dropped by any write on the panel; which of them are showing is decided
+ * per request, against the clock, so an ad starts and ends on time.
+ */
+const placedAds = new Memo<AdRow[]>('shop-ads', 15_000, 10);
 
 /** The live ads for one place, highest priority first. */
 async function liveAds(placement: ShopAdPlacement, now: Date): Promise<AdRow[]> {
-  return ShopBannerModel.find({
-    kind: 'ad',
-    enabled: true,
-    placements: placement,
-    $and: [
-      { $or: [{ startsAt: null }, { startsAt: { $lte: now } }] },
-      { $or: [{ endsAt: null }, { endsAt: { $gt: now } }] },
-    ],
-  })
-    .sort({ priority: -1, createdAt: -1 })
-    .lean<AdRow[]>();
+  const rows = await placedAds.get(placement, () =>
+    ShopBannerModel.find({
+      kind: 'ad',
+      enabled: true,
+      placements: placement,
+      $or: [{ endsAt: null }, { endsAt: { $gt: now } }],
+    })
+      .sort({ priority: -1, createdAt: -1 })
+      .lean<AdRow[]>()
+      .exec(),
+  );
+  return rows.filter(row => (!row.startsAt || row.startsAt <= now) && (!row.endsAt || row.endsAt > now));
 }
 
 const aimedAtNothing = (row: AdRow): boolean =>
