@@ -1,7 +1,15 @@
 import type { RequestHandler } from 'express';
 import { getConfig } from '../config/remote.js';
 import { Errors } from '../lib/errors.js';
+import { Memo } from '../lib/memo.js';
 import { AppReleaseModel } from '../modules/devices/models.js';
+
+/**
+ * Whether a build is blocked, kept a minute per build (D-143): this gate
+ * runs on every request, and a build's status changes when an operator
+ * blocks it — which clears this process's copy at once (`app.ts`).
+ */
+const releaseStatus = new Memo<string | null>('release-status', 60_000, 200);
 
 export function compareVersions(a: string, b: string): number {
   const pa = a.split('.').map(n => parseInt(n, 10) || 0);
@@ -37,8 +45,11 @@ export const versionGate: RequestHandler = async (req, _res, next) => {
     return next(Errors.upgradeRequired(config.app.storeUrl[platform], min));
   }
   if (build) {
-    const release = await AppReleaseModel.findOne({ platform, version: appVersion, build }).lean();
-    if (release?.status === 'blocked') {
+    const status = await releaseStatus.get(`${platform}|${appVersion}|${build}`, async () => {
+      const release = await AppReleaseModel.findOne({ platform, version: appVersion, build }, { status: 1 }).lean();
+      return release?.status ?? null;
+    });
+    if (status === 'blocked') {
       return next(Errors.upgradeRequired(config.app.storeUrl[platform], min));
     }
   }

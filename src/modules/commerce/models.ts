@@ -321,6 +321,10 @@ const addressSchema = new Schema(
   { timestamps: true, collection: 'addresses' },
 );
 addressSchema.index({ userId: 1, isDefault: 1 });
+// The shared-doorstep check at every checkout (RULES A19, `integrity/economic`)
+// asks for the live addresses on one PIN; without this it read every address
+// any member ever saved, once per order (D-143).
+addressSchema.index({ postalCode: 1, deletedAt: 1 });
 export const AddressModel = model('Address', addressSchema);
 
 /** The money side of an order (RULES R12): what the gateway was asked for and where it stands. */
@@ -420,12 +424,29 @@ const orderSchema = new Schema(
 );
 orderSchema.index({ userId: 1, idempotencyKey: 1 }, { unique: true, partialFilterExpression: { idempotencyKey: { $type: 'string' } } });
 orderSchema.index({ userId: 1, placedAt: -1 });
-// Support looks an order up by the number a member reads out.
-orderSchema.index({ number: 1 });
+// Support looks an order up by the number a member reads out — and two
+// orders never answer to one (D-143). A database from before this holds the
+// plain index of the same name; `npm run orders:unique-numbers` swaps it.
+orderSchema.index({ number: 1 }, { unique: true });
 orderSchema.index({ status: 1, placedAt: -1 });
 orderSchema.index({ status: 1, 'payment.expiresAt': 1 });
 orderSchema.index({ userId: 1, 'items.itemId': 1 });
 export const OrderModel = model('Order', orderSchema);
+
+/**
+ * How many order numbers each day has handed out (D-143): `_id` is the day
+ * as the number spells it (`261213`), `seq` the last one taken. One atomic
+ * `$inc` per order, outside the checkout's transaction, so the counter is
+ * never one of the documents two checkouts conflict on.
+ */
+const orderNumberDaySchema = new Schema(
+  {
+    _id: { type: String, required: true },
+    seq: { type: Number, default: 0 },
+  },
+  { collection: 'order_number_days', versionKey: false },
+);
+export const OrderNumberDayModel = model('OrderNumberDay', orderNumberDaySchema);
 
 /**
  * Money owed back through the gateway, one row per payment (RULES R6, R12).

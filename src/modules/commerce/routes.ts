@@ -11,8 +11,8 @@ import { askQuestion, deleteOwnQuestion, listQuestions, questionBody } from './q
 import { relatedFor, tapBanner } from './related.service.js';
 import { requireVerifiedContacts } from '../../middleware/verified.js';
 import {
-  addToWishlist, addressBody, cancelOrder, checkout, clearCart, countOrders, createAddress, deleteAddress, deleteReview, getCart, getItem, getOrder,
-  applyCoupon, deliveryPreferencesBody, getDeliveryPreferences, listAddresses, listItems, shopTree, listOrders, listReviews, listWishlist, payOrder, quote, removeCartLine, removeCoupon,
+  addToWishlist, addressBody, cancelOrder, catalogueForApp, checkout, clearCart, countOrders, createAddress, deleteAddress, deleteReview, getCart, getOrder,
+  applyCoupon, deliveryPreferencesBody, getDeliveryPreferences, itemForApp, listAddresses, shopTreeForApp, listOrders, listReviews, listWishlist, payOrder, quote, removeCartLine, removeCoupon,
   removeFromWishlist, reorder, reportReview, reviewBody, reviewReportBody, setCartLine, setDefaultAddress, setDeliveryPreferences, shopConfig, updateAddress, upsertReview, wishlistIds,
   changeOrderAddress, productDelivery, reviewPhotoBody, uploadReviewPhoto,
 } from './service.js';
@@ -51,7 +51,7 @@ const itemsQuery = z.object({
  */
 commerceRouter.get('/shop/items', validate('query', itemsQuery), async (req, res) => {
   const q = req.query as unknown as z.infer<typeof itemsQuery>;
-  res.json(await listItems({
+  res.json(await catalogueForApp({
     department: q.department, category: q.category, subcategory: q.subcategory, deals: q.deals === 'true', featured: q.featured === 'true',
     inStock: q.inStock === 'true', q: q.q, sort: q.sort, minPrice: q.minPrice, maxPrice: q.maxPrice, minRating: q.minRating,
     cursor: q.cursor, limit: q.limit,
@@ -78,7 +78,7 @@ commerceRouter.get('/shop/suggestions', async (req, res) => {
  * `data` alone — is answered exactly as it was.
  */
 commerceRouter.get('/shop/categories', async (_req, res) => {
-  const tree = await shopTree();
+  const tree = await shopTreeForApp();
   res.json({ data: tree.categories, departments: tree.departments, nextCursor: null });
 });
 
@@ -88,7 +88,7 @@ commerceRouter.get('/shop/config', async (_req, res) => {
 });
 
 commerceRouter.get('/shop/items/:id', async (req, res) => {
-  res.json(await getItem(req.params.id as string));
+  res.json(await itemForApp(req.params.id as string));
 });
 
 /**
@@ -291,8 +291,12 @@ const quoteBody = z.object({
   couponCode: couponField.nullable().optional(),
 }).strict();
 
-/** The till's arithmetic for some lines, with nothing placed — what "Buy now" shows first. */
-commerceRouter.post('/checkout/quote', validate('body', quoteBody), async (req, res) => {
+/**
+ * The till's arithmetic for some lines, with nothing placed — what "Buy now" shows first.
+ * A product page asks once as it opens, so the ceiling is a browsing pace,
+ * not a buying one (RULES Z3, D-143).
+ */
+commerceRouter.post('/checkout/quote', rateLimit({ name: 'quote-user', max: 120, windowSeconds: 60, by: 'user' }), validate('body', quoteBody), async (req, res) => {
   const body = req.body as z.infer<typeof quoteBody>;
   res.json(await quote(req.ctx.userId!, body.lines, body.coins, body.couponCode ?? null));
 });
@@ -316,8 +320,12 @@ const checkoutBody = z.object({
  * Both contacts proven first (RULES O5), then the idempotency replay, then
  * the transaction. The middleware order is the gate order: a user who has
  * not verified is told so before anything is held or stored.
+ *
+ * Before all of them, a ceiling per member (RULES Z3, D-143): a person
+ * places a few orders a minute at most, a script on a sale's first minute
+ * hundreds. Retries of one attempt count too, and stay far below it.
  */
-commerceRouter.post('/checkout', requireVerifiedContacts, validate('body', checkoutBody), idempotent, async (req, res) => {
+commerceRouter.post('/checkout', rateLimit({ name: 'checkout-user', max: 10, windowSeconds: 60, by: 'user' }), requireVerifiedContacts, validate('body', checkoutBody), idempotent, async (req, res) => {
   const body = req.body as z.infer<typeof checkoutBody>;
   res.json(await checkout({
     userId: req.ctx.userId!, lines: body.lines, fromCart: body.fromCart, addressId: body.addressId, coins: body.coins, couponCode: body.couponCode,

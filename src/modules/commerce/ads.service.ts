@@ -1,4 +1,5 @@
 import { getConfig } from '../../config/remote.js';
+import { countLater } from '../../lib/counters.js';
 import { shopAdSchema, shopAdsSchema, type ShopAd, type ShopAdPlacement, type ShopAds, type ShopItem } from '../../contracts/index.js';
 import { ShopBannerModel } from './models.js';
 import { shopItemsById } from './service.js';
@@ -100,9 +101,8 @@ async function present(rows: AdRow[], limit: number, keep: (row: AdRow, item: Sh
     if (!keep(row, item)) continue;
     out.push(toAd(row, item));
   }
-  if (out.length > 0) {
-    await ShopBannerModel.updateMany({ _id: { $in: out.map(ad => ad.id) } }, { $inc: { 'counters.shown': 1 } });
-  }
+  // Written with the next batch of counts (D-143), not one write per screen.
+  for (const ad of out) countLater(ShopBannerModel, ad.id, 'counters.shown');
   return out;
 }
 

@@ -1,4 +1,5 @@
 import request from 'supertest';
+import { flushCounters } from '../src/lib/counters.js';
 import { describe, expect, it } from 'vitest';
 import { invalidateConfig } from '../src/config/remote.js';
 import { MediaModel } from '../src/modules/account/models.js';
@@ -359,7 +360,8 @@ describe('D-130: sponsored products', () => {
     expect(other.adLabel).toBe('Sponsored');
     expect(other.sections.map((row: { id: string }) => row.id)).toContain('ads');
 
-    // Counted as shown each time a screen was handed it.
+    // Counted as shown each time a screen was handed it — written in a batch (D-143).
+    await flushCounters();
     const row = await ShopBannerModel.findById(everywhere).lean();
     expect(row!.counters!.shown).toBe(4);
 

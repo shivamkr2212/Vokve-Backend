@@ -1,10 +1,11 @@
 import cors from 'cors';
-import express, { type Request, type Response } from 'express';
+import express, { type Request, type RequestHandler, type Response } from 'express';
 import helmet from 'helmet';
 import { pinoHttp } from 'pino-http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { env, isTest } from './config/env.js';
 import { logger } from './lib/logger.js';
+import { clearMemos } from './lib/memo.js';
 import { verifyAppleNotification } from './lib/appleIdentity.js';
 import { Errors } from './lib/errors.js';
 import { requireAuth } from './middleware/auth.js';
@@ -14,6 +15,7 @@ import { handleAppleNotification } from './modules/identity/appleNotifications.s
 import { requestContext } from './middleware/requestContext.js';
 import { versionGate } from './middleware/version.js';
 import { maintenanceGate } from './middleware/maintenance.js';
+import { memberLimit } from './middleware/memberLimit.js';
 import { accountRouter, aboutRouter } from './modules/account/routes.js';
 import { adminAutomationsRouter } from './modules/admin/automations.routes.js';
 import { adminCronRouter } from './modules/admin/cron.routes.js';
@@ -122,6 +124,22 @@ export function requestLogger() {
     },
   });
 }
+
+/**
+ * An operator's change reaches the app on this process's next request
+ * (D-143): the reads every member shares are kept a few seconds in memory
+ * (`lib/memo.ts`), and any write on the panel — a price, a shelf, a blocked
+ * build — drops them once it has been answered. Other processes catch up
+ * within their own window.
+ */
+const forgetCachedReads: RequestHandler = (req, res, next) => {
+  if (req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS') {
+    // `finish` as the answer goes out; `close` too, for one cut short.
+    res.once('finish', clearMemos);
+    res.once('close', clearMemos);
+  }
+  next();
+};
 
 /**
  * The Express app, without a listener, so tests can mount it on supertest.
@@ -241,6 +259,9 @@ app.get("/", (req, res) => {
     },
   );
 
+  // One member's ceiling on the whole API (RULES Z3, D-143) — first, being
+  // the cheapest: a looping client is turned away before anything is read.
+  app.use(memberLimit);
   app.use(versionGate);
   // Maintenance (RULES DV14): after the version gate, so a retired build is
   // still told to update; before every member route, the panel's excepted.
@@ -275,7 +296,7 @@ app.get("/", (req, res) => {
   // then the routers, each route of which checks its own permission.
   v1.use(adminSessionRouter);
   v1.use(staffPublicRouter);
-  v1.use('/admin', requireAdmin, recordStaffActivity);
+  v1.use('/admin', requireAdmin, recordStaffActivity, forgetCachedReads);
   v1.use(staffRouter);
   v1.use(adminNutritionRouter);
   v1.use(adminUsersRouter);

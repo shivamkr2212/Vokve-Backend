@@ -12,6 +12,15 @@ import { CONFIG_DEFAULTS, type AppConfig } from './defaults.js';
  */
 const TTL_MS = 30_000;
 let cached: { at: number; value: AppConfig } | null = null;
+/**
+ * The read in flight, shared (D-143): at the moment the cache runs out every
+ * request in progress would otherwise start its own read of `app_config` —
+ * hundreds at once in a busy minute. `generation` moves on each
+ * `invalidateConfig()`, so a read that started before an admin write cannot
+ * put the old values back after it.
+ */
+let loading: { generation: number; value: Promise<AppConfig> } | null = null;
+let generation = 0;
 
 /**
  * Exported for the admin config writer, which has to know what a patch
@@ -35,18 +44,37 @@ export async function getConfig(): Promise<AppConfig> {
   if (cached && Date.now() - cached.at < TTL_MS) {
     return cached.value;
   }
+  if (loading && loading.generation === generation) return loading.value;
+  const mine = generation;
+  const value = readConfig().then(
+    read => {
+      if (mine === generation) cached = { at: Date.now(), value: read };
+      return read;
+    },
+  );
+  const entry = { generation: mine, value };
+  loading = entry;
+  const done = () => {
+    if (loading === entry) loading = null;
+  };
+  value.then(done, done);
+  return value;
+}
+
+async function readConfig(): Promise<AppConfig> {
   const docs = await AppConfigModel.find().lean();
   let value: AppConfig = structuredClone(CONFIG_DEFAULTS);
   for (const doc of docs) {
     value = deepMerge(value, { [String(doc._id)]: doc.value });
   }
   validate(value);
-  cached = { at: Date.now(), value };
   return value;
 }
 
 export function invalidateConfig(): void {
   cached = null;
+  loading = null;
+  generation += 1;
 }
 
 /**

@@ -4,6 +4,7 @@ import { devRoutesEnabled, env, isProduction } from './config/env.js';
 import { connectMongo, disconnectMongo } from './db/mongo.js';
 import { getKV } from './db/redis.js';
 import { closeCronQueue, cronQueueConfigured, prepareSchedules } from './jobs/queue.js';
+import { flushCounters, startCounterFlush } from './lib/counters.js';
 import { logger, logListening } from './lib/logger.js';
 import { isAppleRevocationConfigured } from './lib/appleTokens.js';
 import { alertChannels } from './lib/alerts.js';
@@ -100,11 +101,17 @@ async function main() {
   // The API runs no jobs: it seeds the built-ins and makes Redis's
   // schedulers match them, and the worker (`npm run worker`) does the rest.
   void prepareSchedules('api').catch(err => logger.error({ err }, 'jobs.seed_failed'));
+  // Popularity and banner counts, written in batches (D-143).
+  const stopCounters = startCounterFlush();
 
   const shutdown = async (signal: string) => {
     logger.info({ signal }, 'shutting down');
+    stopCounters();
     server.close();
     await closeCronQueue();
+    // What was counted since the last batch, before the database goes —
+    // a deploy's reload would otherwise drop a few seconds of counts.
+    await flushCounters().catch(err => logger.error({ err }, 'counters.flush_failed'));
     await getKV().quit();
     await disconnectMongo();
     process.exit(0);

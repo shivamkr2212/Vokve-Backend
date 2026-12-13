@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { flushCounters } from '../../lib/counters.js';
 import { Errors } from '../../lib/errors.js';
 import { newId } from '../../lib/ids.js';
 import { SHOP_AD_PLACEMENTS, shopAdPlacementSchema } from '../../contracts/index.js';
@@ -163,6 +164,9 @@ function toView(row: BannerRow, now: Date) {
 
 /** Every banner, live first, then by priority; an ad with the product it advertises, as the panel shows it. */
 export async function listBanners(now = new Date()) {
+  // The shown/tap counts this process is still holding go in first (D-143),
+  // so the panel's figures are the ones counted until now.
+  await flushCounters();
   const rows = await ShopBannerModel.find({}).sort({ priority: -1, createdAt: -1 }).lean<BannerRow[]>();
   const order = { live: 0, scheduled: 1, off: 2, ended: 3 } as const;
   const itemIds = [...new Set(rows.map(row => row.itemId).filter((id): id is string => Boolean(id)))];
@@ -313,6 +317,7 @@ export async function updateBanner(actor: string, id: string, input: z.infer<typ
 }
 
 export async function deleteBanner(actor: string, id: string, note?: string, now = new Date()) {
+  await flushCounters();
   const before = await ShopBannerModel.findById(id).lean<BannerRow | null>();
   if (!before) throw Errors.notFound('That banner');
   await ShopBannerModel.deleteOne({ _id: id });

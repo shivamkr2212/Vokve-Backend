@@ -1,3 +1,4 @@
+import { Memo } from '../../lib/memo.js';
 import { ShopCategoryModel, ShopDepartmentModel, ShopItemModel } from './models.js';
 
 /**
@@ -163,18 +164,27 @@ export async function listDepartmentRows(): Promise<Department[]> {
 }
 
 /**
+ * Kept 30 s (D-143): every list, product page, basket and checkout asks it,
+ * and it changes only when an operator moves a shelf — which clears it here
+ * at once. Read-only to callers, since they share it.
+ */
+const shelfPlaces = new Memo<ReadonlyMap<string, string | null>>('shelf-places', 30_000, 1);
+
+/**
  * Which live department each shelf hangs under, for a list of items to say
  * where it is found (D-127). One small read — a few dozen shelves — so the
  * catalogue does not run the catch-up writes of `ensureShelves` just to
  * label its rows. A shelf under a retired department reads as unplaced.
  */
-export async function departmentOfShelf(): Promise<Map<string, string | null>> {
-  const [shelves, departments] = await Promise.all([
-    ShopCategoryModel.find({}, { department: 1 }).lean(),
-    ShopDepartmentModel.find({ active: { $ne: false } }, { _id: 1 }).lean(),
-  ]);
-  const live = new Set(departments.map(row => row._id));
-  return new Map(shelves.map(row => [row._id, row.department && live.has(row.department) ? row.department : null]));
+export function departmentOfShelf(): Promise<ReadonlyMap<string, string | null>> {
+  return shelfPlaces.get('all', async () => {
+    const [shelves, departments] = await Promise.all([
+      ShopCategoryModel.find({}, { department: 1 }).lean(),
+      ShopDepartmentModel.find({ active: { $ne: false } }, { _id: 1 }).lean(),
+    ]);
+    const live = new Set(departments.map(row => row._id));
+    return new Map(shelves.map(row => [row._id, row.department && live.has(row.department) ? row.department : null]));
+  });
 }
 
 /** Every place an item is listed, its own shelf first and no place twice. */

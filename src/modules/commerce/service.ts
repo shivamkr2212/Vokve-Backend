@@ -9,6 +9,8 @@ import { localDayOf } from '../../lib/dates.js';
 import { ApiError, Errors } from '../../lib/errors.js';
 import { newId } from '../../lib/ids.js';
 import { logger } from '../../lib/logger.js';
+import { countLater } from '../../lib/counters.js';
+import { Memo } from '../../lib/memo.js';
 import { IMAGE_TYPES, sniffImage } from '../../lib/storage.js';
 import {
   capturedPayments, createGatewayOrder, itemModeInForce, knownMethods, methodsForOrder, moneyPaymentsAccepted, offeredMethods, paymentKeyId, paymentProvider,
@@ -64,8 +66,8 @@ import { checkRedemption } from '../integrity/economic.service.js';
 import { notify } from '../notifications/service.js';
 import { AuditLogModel } from '../platform/models.js';
 import {
-  AddressModel, CartModel, CouponModel, CouponUsageModel, DeliveryPreferencesModel, OrderModel, ReviewModel, ShopInventoryModel, ShopItemModel,
-  WishlistModel,
+  AddressModel, CartModel, CouponModel, CouponUsageModel, DeliveryPreferencesModel, OrderModel, OrderNumberDayModel, ReviewModel, ShopInventoryModel,
+  ShopItemModel, WishlistModel,
 } from './models.js';
 import { attemptRefund, queueRefund, type RefundOutcome } from './refunds.service.js';
 import { departmentOfShelf, ensureShelves, listDepartmentRows, listedOn, placementsOf } from './shelves.js';
@@ -338,7 +340,7 @@ function mrpCoinsOf(row: Pick<ItemRow, 'price' | 'mrp'>, coinPrice: number): num
  * The departments an item is found in (D-127): its own shelf's first, then
  * those of the other shelves it is listed on, each once.
  */
-function departmentsOf(row: ItemRow, places: Map<string, string | null>): string[] {
+function departmentsOf(row: ItemRow, places: ReadonlyMap<string, string | null>): string[] {
   const out: string[] = [];
   for (const place of placementsOf(row)) {
     const department = places.get(place.category);
@@ -347,7 +349,7 @@ function departmentsOf(row: ItemRow, places: Map<string, string | null>): string
   return out;
 }
 
-function toItem(row: ItemRow, onHand: number, cfg: CommerceConfig, places: Map<string, string | null>): ShopItem {
+function toItem(row: ItemRow, onHand: number, cfg: CommerceConfig, places: ReadonlyMap<string, string | null>): ShopItem {
   const mode = modeOf(row, cfg);
   const coinPrice = coinPriceOf(row, cfg);
   return shopItemSchema.parse({
@@ -421,9 +423,15 @@ function searchFilter(q: string): Record<string, unknown> | null {
 
 /**
  * The catalogue, filtered, searched, sorted and paged. `inStock` is the
- * inventory's `onHand > 0` (RULES R8), joined here rather than denormalised —
- * which is why the in-stock filter is applied after the read: stock is the
- * one thing about an item that changes by the minute.
+ * inventory's `onHand > 0` (RULES R8), joined here rather than denormalised:
+ * stock is the one thing about an item that changes by the minute.
+ *
+ * The database does the narrowing, the ordering and the paging, and only
+ * the page's items and their stock come back (D-143). It used to read every
+ * item that matched and the whole inventory, then cut the page out in
+ * memory — a read that grew with the catalogue on every scroll of every
+ * member. The in-stock filter is the items whose inventory row holds a unit,
+ * asked for by id; the order, the page and `total` are what they were.
  */
 export async function listItems(query: CatalogueQuery = {}): Promise<{ data: ShopItem[]; nextCursor: string | null; total: number }> {
   const filter: Record<string, unknown> = { active: true };
@@ -455,20 +463,57 @@ export async function listItems(query: CatalogueQuery = {}): Promise<{ data: Sho
   if (search) where.push(...(search.$and as Record<string, unknown>[]));
   if (where.length > 0) filter.$and = where;
 
-  const [cfg, rows, stock] = await Promise.all([
-    commerceConfig(),
-    ShopItemModel.find(filter).sort(SORTS[query.sort ?? 'popular']).lean(),
-    ShopInventoryModel.find({}, { onHand: 1 }).lean(),
-  ]);
-  const onHand = new Map(stock.map(s => [s._id, s.onHand]));
-  let items = rows.map(row => toItem(row as unknown as ItemRow, onHand.get(row._id) ?? 0, cfg, places));
-  if (query.inStock) items = items.filter(item => item.inStock);
+  if (query.inStock) {
+    const stocked = await ShopInventoryModel.find({ onHand: { $gt: 0 } }, { _id: 1 }).lean();
+    filter._id = { $in: stocked.map(row => row._id) };
+  }
 
   const limit = Math.min(100, Math.max(1, query.limit ?? 20));
   const offset = offsetOf(query.cursor);
-  const page = items.slice(offset, offset + limit);
+  const [cfg, rows, total] = await Promise.all([
+    commerceConfig(),
+    ShopItemModel.find(filter).sort(SORTS[query.sort ?? 'popular']).skip(offset).limit(limit).lean(),
+    ShopItemModel.countDocuments(filter),
+  ]);
+  const stock = rows.length > 0
+    ? await ShopInventoryModel.find({ _id: { $in: rows.map(row => row._id) } }, { onHand: 1 }).lean()
+    : [];
+  const onHand = new Map(stock.map(s => [s._id, s.onHand]));
+  const page = rows.map(row => toItem(row as unknown as ItemRow, onHand.get(row._id) ?? 0, cfg, places));
   const end = offset + page.length;
-  return { data: page, nextCursor: end < items.length ? cursorFor(end) : null, total: items.length };
+  return { data: page, nextCursor: end < total ? cursorFor(end) : null, total };
+}
+
+// ─── What the app reads, kept a few seconds (D-143) ───────────────────────
+//
+// The same answer for every member, so one process reads each once per
+// window however many phones ask. Members only: the panel reads the
+// functions above directly and always sees the database as it is. Up to a
+// window old — a unit sold a moment ago can still read as in stock; the
+// checkout's own transaction is what decides (RULES R2, R8).
+
+const catalogueCache = new Memo<Awaited<ReturnType<typeof listItems>>>('shop-items', 15_000, 300);
+const treeCache = new Memo<Awaited<ReturnType<typeof shopTree>>>('shop-tree', 30_000, 1);
+const itemCache = new Memo<ShopItem>('shop-item', 15_000, 2_000);
+
+/** A page of the catalogue, as `GET /shop/items` serves it. */
+export function catalogueForApp(query: CatalogueQuery): Promise<Awaited<ReturnType<typeof listItems>>> {
+  const key = JSON.stringify([
+    query.department ?? null, query.category ?? null, query.subcategory ?? null, Boolean(query.deals), Boolean(query.featured),
+    Boolean(query.inStock), query.q ? query.q.trim().toLowerCase().replace(/\s+/g, ' ') : null, query.sort ?? 'popular',
+    query.minPrice ?? null, query.maxPrice ?? null, query.minRating ?? null, offsetOf(query.cursor), query.limit ?? 20,
+  ]);
+  return catalogueCache.get(key, () => listItems(query));
+}
+
+/** The shelves and departments, as `GET /shop/categories` serves them. */
+export function shopTreeForApp(): ReturnType<typeof shopTree> {
+  return treeCache.get('all', () => shopTree());
+}
+
+/** One product, as `GET /shop/items/:id` serves it. A product not found is not kept. */
+export function itemForApp(id: string): Promise<ShopItem> {
+  return itemCache.get(id, () => getItem(id));
 }
 
 /**
@@ -1756,22 +1801,50 @@ function orderTitle(lines: { item: { title: string } }[]): string {
  * digits — `VKV2609191234`. Short enough to say down a phone line, which
  * a uuid is not; the order's `_id` is still what everything keys on.
  *
- * The suffix is checked against the day's orders rather than trusted to
- * chance: four digits collide about half the time inside a year at even a
- * modest daily volume, and two orders answering to one number is the sort
- * of thing support discovers at the worst moment. Six digits on the (never
- * seen) day that every attempt collides.
+ * Each day counts its orders (`order_number_days`, one atomic `$inc`) and
+ * the count is turned into the digits, so no two orders of a day share a
+ * number and none is looked for first (D-143). It used to draw four random
+ * digits and ask the orders whether each was taken — up to five reads per
+ * checkout, two checkouts in the same instant could both be told "free",
+ * and past a few thousand orders in a day nearly every draw was taken. The
+ * unique index on `number` is the backstop (RULES D8): an order the old way
+ * on the day this shipped can still hold one, and the checkout then takes
+ * the next.
  */
 async function nextOrderNumber(placedAt: Date, timeZone: string): Promise<string> {
   // The member's own day, not the server's: read off the process's zone this
   // was a day behind on anything placed before 05:30 IST, so the number they
   // read out to support disagreed with the date on their own order.
   const day = localDayOf(placedAt, timeZone).slice(2).replace(/-/g, '');
-  for (let attempt = 0; attempt < 5; attempt++) {
-    const candidate = `VKV${day}${String(Math.floor(Math.random() * 10_000)).padStart(4, '0')}`;
-    if (!(await OrderModel.exists({ number: candidate }))) return candidate;
+  const counted = await OrderNumberDayModel.findOneAndUpdate(
+    { _id: day },
+    { $inc: { seq: 1 } },
+    { upsert: true, new: true, projection: { seq: 1 } },
+  ).lean();
+  return `VKV${day}${orderNumberDigits(counted!.seq)}`;
+}
+
+/**
+ * The digits for a day's `seq`-th order: the first ten thousand in four
+ * digits, the next million in six, then eight — each block walked in a
+ * scrambled order (a step coprime to its size visits every value once), so
+ * the number does not read off how many orders the shop took that day.
+ * Lengths differ between blocks, so two blocks never give one number.
+ */
+const NUMBER_BLOCKS = [
+  { size: 10_000, digits: 4, step: 7_919, start: 4_271 },
+  { size: 1_000_000, digits: 6, step: 611_953, start: 284_717 },
+  { size: 100_000_000, digits: 8, step: 61_190_533, start: 37_015_489 },
+] as const;
+
+export function orderNumberDigits(seq: number): string {
+  let index = seq - 1;
+  for (const block of NUMBER_BLOCKS) {
+    // Below 2^53 throughout: 10^8 × 6.2·10^7 ≈ 6.2·10^15.
+    if (index < block.size) return String((index * block.step + block.start) % block.size).padStart(block.digits, '0');
+    index -= block.size;
   }
-  return `VKV${day}${String(Math.floor(Math.random() * 1_000_000)).padStart(6, '0')}`;
+  throw new Error(`order number ${seq} is past what one day can number`);
 }
 
 /**
@@ -1863,6 +1936,13 @@ function resolveMethod(chosen: PaymentMethod | undefined, q: Quote, cfg: Commerc
 /** Mongo's duplicate-key error, which a unique index raises inside a transaction too. */
 function isDuplicateKey(err: unknown): boolean {
   return typeof err === 'object' && err !== null && (err as { code?: number }).code === 11000;
+}
+
+/** A duplicate on the order's `number`, not on its idempotency key. */
+function isDuplicateOrderNumber(err: unknown): boolean {
+  if (!isDuplicateKey(err)) return false;
+  const { keyPattern, keyValue } = err as { keyPattern?: Record<string, unknown>; keyValue?: Record<string, unknown> };
+  return Boolean(keyPattern && 'number' in keyPattern) || Boolean(keyValue && 'number' in keyValue);
 }
 
 /**
@@ -2022,7 +2102,7 @@ export async function checkout(input: CheckoutInput): Promise<CheckoutResult> {
 
   const orderId = newId('ord');
   const now = new Date();
-  const number = await nextOrderNumber(now, input.timezone ?? config.locale.timezone);
+  let number = await nextOrderNumber(now, input.timezone ?? config.locale.timezone);
   const window = deliveryWindowFrom(now, cfg, address.postalCode, Math.max(0, ...priced.map(l => l.row.handlingDays ?? 0)));
   const snapshot = snapshotAddress(address);
   const coinsMc = toMilli(q.coinsApplied);
@@ -2091,8 +2171,6 @@ export async function checkout(input: CheckoutInput): Promise<CheckoutResult> {
       ).lean();
       if (!stock) throw new ApiError(409, 'OUT_OF_STOCK', `${line.item.title} is sold out.`, { itemId: line.item.id });
       if (stock.onHand <= stock.lowStockAt) logger.warn({ itemId: line.item.id, onHand: stock.onHand }, 'commerce.low_stock');
-      // "Popular" is what sells: one more for this item.
-      await ShopItemModel.updateOne({ _id: line.item.id }, { $inc: { popularity: line.quantity } }, { session });
     }
     const [order] = await OrderModel.create([{
       _id: orderId, number, userId: input.userId, status, currency: q.currency,
@@ -2133,18 +2211,33 @@ export async function checkout(input: CheckoutInput): Promise<CheckoutResult> {
   });
 
   let result: Awaited<ReturnType<typeof placeInTransaction>>;
-  try {
-    result = await placeInTransaction();
-  } catch (err) {
-    // The same key got there first — a retry racing its own original past
-    // the request-level guard. That order is the answer; nothing was taken
-    // twice, because this transaction rolled back whole.
-    if (isDuplicateKey(err)) {
-      const again = await replayCheckout(input.userId, input.idempotencyKey, cfg);
-      if (again) return again;
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      result = await placeInTransaction();
+      break;
+    } catch (err) {
+      // The number is held by an order numbered the old way (D-143): the
+      // transaction rolled back whole, so take the next number and go again.
+      if (isDuplicateOrderNumber(err) && attempt < 3) {
+        number = await nextOrderNumber(now, input.timezone ?? config.locale.timezone);
+        continue;
+      }
+      // The same key got there first — a retry racing its own original past
+      // the request-level guard. That order is the answer; nothing was taken
+      // twice, because this transaction rolled back whole.
+      if (isDuplicateKey(err)) {
+        const again = await replayCheckout(input.userId, input.idempotencyKey, cfg);
+        if (again) return again;
+      }
+      throw err;
     }
-    throw err;
   }
+
+  // "Popular" is what sells: one more for each unit (RULES R10). Counted
+  // after the commit and written a few seconds later (`lib/counters.ts`),
+  // not in the transaction — there it made every checkout of one product
+  // conflict on that product's row (D-143).
+  for (const line of priced) countLater(ShopItemModel, line.item.id, 'popularity', line.quantity);
 
   let payment: CheckoutResult['payment'] = null;
   if (pending) {

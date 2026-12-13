@@ -17,6 +17,7 @@ const { createApp } = await import('./app.js');
 const { env } = await import('./config/env.js');
 const { logger, logListening } = await import('./lib/logger.js');
 const { cronQueueConfigured, prepareSchedules } = await import('./jobs/queue.js');
+const { startCounterFlush } = await import('./lib/counters.js');
 const { configurePlayIntegrityFromEnv } = await import('./lib/playIntegrity.js');
 await configurePlayIntegrityFromEnv();
 
@@ -36,5 +37,6 @@ createApp().listen(env.PORT, err => {
 // Jobs run in the worker, which cannot reach this in-memory database; with
 // Redis set, the schedulers are synced all the same so the panel shows them.
 await prepareSchedules('api');
+startCounterFlush();
 
 process.on('SIGINT', async () => { await replSet.stop(); process.exit(0); });

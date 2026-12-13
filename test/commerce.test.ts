@@ -9,6 +9,7 @@ import { CoinLedgerModel } from '../src/modules/economy/models.js';
 import { credit } from '../src/modules/economy/service.js';
 import { UserModel } from '../src/modules/identity/models.js';
 import { NotificationModel } from '../src/modules/notifications/models.js';
+import { flushCounters } from '../src/lib/counters.js';
 import { localDayOf } from '../src/lib/dates.js';
 import { setWhatsAppTransport } from '../src/lib/whatsapp.js';
 import { app, authed, signUpAndRegister, type Session } from './helpers.js';
@@ -567,6 +568,8 @@ describe('commerce: orders, cancellation and expiry (RULES R5–R7)', () => {
     expect(cancelled.body.order).toMatchObject({ status: 'cancelled', cancellable: false, payment: { status: 'refunded' } });
     expect(cancelled.body.balance).toBe(3_000 - 200);
     expect((await ShopInventoryModel.findById('shaker').lean())!.onHand).toBe(before - 2);
+    // Counted after each commit and written in a batch (D-143).
+    await flushCounters();
     expect((await ShopItemModel.findById('shaker').lean())!.popularity).toBe(220 + 3);
     const refund = await CoinLedgerModel.findOne({ userId: session.userId, source: 'refund', referenceType: 'order_cancel' }).lean();
     expect(refund?.amountMc).toBe(100_000);

@@ -1,4 +1,5 @@
 import { CONFIG_DEFAULTS, type AppConfig } from '../../config/defaults.js';
+import { countLater } from '../../lib/counters.js';
 import { getConfig } from '../../config/remote.js';
 import {
   PRODUCT_PAGE_SECTION_IDS,
@@ -74,7 +75,7 @@ function placeKeys(row: ItemFacts): { shelves: Set<string>; subs: Set<string> } 
  * price, with a shared tag as the tie-break. Scored rather than filtered,
  * so a product alone on its subcategory still gets a shelf of neighbours.
  */
-async function similarTo(item: ItemFacts, departments: Map<string, string | null>, limit: number): Promise<string[]> {
+async function similarTo(item: ItemFacts, departments: ReadonlyMap<string, string | null>, limit: number): Promise<string[]> {
   const mine = placeKeys(item);
   const myDepartments = new Set([...mine.shelves].map(shelf => departments.get(shelf)).filter((d): d is string => Boolean(d)));
   const nearShelves = [...departments].filter(([, dept]) => dept && myDepartments.has(dept)).map(([shelf]) => shelf);
@@ -110,7 +111,7 @@ async function similarTo(item: ItemFacts, departments: Map<string, string | null
  * the shelf, the best sellers of the departments it is in. Never one of
  * `skip` — the similar shelf already shows those.
  */
-async function boughtWith(item: ItemFacts, departments: Map<string, string | null>, skip: Set<string>, limit: number): Promise<string[]> {
+async function boughtWith(item: ItemFacts, departments: ReadonlyMap<string, string | null>, skip: Set<string>, limit: number): Promise<string[]> {
   const together = await OrderModel.aggregate<{ _id: string; orders: number }>([
     { $match: { 'items.itemId': item._id, status: { $in: [...BOUGHT_STATUSES] } } },
     { $sort: { createdAt: -1 } },
@@ -262,10 +263,10 @@ export async function relatedFor(itemId: string, userId: string, now = new Date(
   const fitting = banners.filter(row => bannerFits(row, itemId, shelves, inDepartments));
   const offers = on.has('offers') ? fitting.filter(row => row.kind === 'offer').slice(0, BANNERS_PER_ROW) : [];
   const promotions = on.has('promotions') ? fitting.filter(row => row.kind === 'promotion').slice(0, BANNERS_PER_ROW) : [];
-  const handedOut = [...offers, ...promotions].map(row => row._id);
-  if (handedOut.length > 0) {
-    await ShopBannerModel.updateMany({ _id: { $in: handedOut } }, { $inc: { 'counters.shown': 1 } });
-  }
+  // Counted, and written with the next batch (D-143): the sale's banner is
+  // on every product page, so a write each was every member at once on one
+  // banner's row.
+  for (const row of [...offers, ...promotions]) countLater(ShopBannerModel, row._id, 'counters.shown');
 
   return productRelatedSchema.parse({
     sections,
@@ -285,5 +286,5 @@ export async function relatedFor(itemId: string, userId: string, now = new Date(
 
 /** A member tapped a banner. Counted, never refused — a banner taken down since is simply not counted. */
 export async function tapBanner(bannerId: string): Promise<void> {
-  await ShopBannerModel.updateOne({ _id: bannerId }, { $inc: { 'counters.taps': 1 } });
+  countLater(ShopBannerModel, bannerId, 'counters.taps');
 }

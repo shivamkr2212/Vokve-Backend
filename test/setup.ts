@@ -84,6 +84,10 @@ beforeAll(async () => {
 });
 
 afterEach(async () => {
+  // Counts a test left waiting (D-143) are written before the wipe, onto rows
+  // about to go — never onto the next test's seeded row of the same id.
+  const { flushCounters } = await import('../src/lib/counters.js');
+  await flushCounters();
   const collections = await mongoose.connection.db!.collections();
   await Promise.all(collections.map(c => c.deleteMany({})));
   const { invalidateConfig } = await import('../src/config/remote.js');
@@ -93,6 +97,9 @@ afterEach(async () => {
   // tests `quit()` only empties the map — the instance stays usable.
   const { getKV } = await import('../src/db/redis.js');
   await getKV().quit();
+  // And the per-member request ceiling, kept in this process (D-143).
+  const { resetMemberLimit } = await import('../src/middleware/memberLimit.js');
+  resetMemberLimit();
 });
 
 afterAll(async () => {
