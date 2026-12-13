@@ -16,6 +16,7 @@ import { versionGate } from './middleware/version.js';
 import { maintenanceGate } from './middleware/maintenance.js';
 import { accountRouter, aboutRouter } from './modules/account/routes.js';
 import { adminAutomationsRouter } from './modules/admin/automations.routes.js';
+import { adminCronRouter } from './modules/admin/cron.routes.js';
 import { adminPopupsRouter } from './modules/admin/popups.routes.js';
 import { adminUsersRouter } from './modules/admin/routes.js';
 import { registerWishlistGoalAlerts } from './modules/commerce/wishlistGoals.service.js';
@@ -279,6 +280,7 @@ app.get("/", (req, res) => {
   v1.use(adminNutritionRouter);
   v1.use(adminUsersRouter);
   v1.use(adminAutomationsRouter);
+  v1.use(adminCronRouter);
   v1.use(adminPopupsRouter);
   v1.use(adminSiteRouter);
   app.use('/v1', v1);

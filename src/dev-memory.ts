@@ -16,7 +16,7 @@ await seed();
 const { createApp } = await import('./app.js');
 const { env } = await import('./config/env.js');
 const { logger, logListening } = await import('./lib/logger.js');
-const { startScheduler } = await import('./jobs/scheduler.js');
+const { cronQueueConfigured, prepareSchedules } = await import('./jobs/queue.js');
 const { configurePlayIntegrityFromEnv } = await import('./lib/playIntegrity.js');
 await configurePlayIntegrityFromEnv();
 
@@ -29,9 +29,12 @@ createApp().listen(env.PORT, err => {
     Environment: env.NODE_ENV,
     MongoDB: 'in-memory replica set (wiped on exit)',
     'OTP echo': env.OTP_DEV_ECHO ? 'on' : 'off',
+    Jobs: cronQueueConfigured() ? 'BullMQ (worker separate)' : 'OFF — no REDIS_URL',
     'Log level': env.LOG_LEVEL,
   }, 'vokve-backend (dev:memory) is running');
 });
-startScheduler();
+// Jobs run in the worker, which cannot reach this in-memory database; with
+// Redis set, the schedulers are synced all the same so the panel shows them.
+await prepareSchedules('api');
 
 process.on('SIGINT', async () => { await replSet.stop(); process.exit(0); });

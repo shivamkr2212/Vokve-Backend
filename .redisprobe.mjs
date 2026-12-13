@@ -1,0 +1,14 @@
+import { RedisMemoryServer } from 'redis-memory-server';
+import { Redis } from 'ioredis';
+const probe = await RedisMemoryServer.create();
+const port = await probe.getPort();
+console.log('host', await probe.getHost(), 'port', port);
+await probe.stop();
+const t0 = Date.now();
+const s = await RedisMemoryServer.create({ instance: { port } });
+console.log('restarted in', Date.now() - t0, 'port', await s.getPort(), 'running', s.getInstanceInfo() && true);
+const c = new Redis(`redis://127.0.0.1:${port}`, { maxRetriesPerRequest: null, enableOfflineQueue: false });
+c.on('error', e => console.log('err', e.message));
+await new Promise(r => c.once('ready', r));
+console.log('ping', await c.ping());
+c.disconnect(); await s.stop();

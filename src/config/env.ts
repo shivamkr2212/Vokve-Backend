@@ -57,6 +57,17 @@ const envSchema = z.object({
   TRUST_PROXY_HOPS: z.preprocess(value => (value === '' ? undefined : value), z.coerce.number().int().min(0).max(10).default(1)),
   MONGODB_URI: z.string().default('mongodb://localhost:27017/vokve?replicaSet=rs0&directConnection=true'),
   REDIS_URL: z.string().optional(),
+  /**
+   * The scheduled jobs' queue (BullMQ). It lives in `REDIS_URL` unless this
+   * points it somewhere else — the test suite uses it to reach its own
+   * in-memory Redis while the rate limits stay in memory. Without either,
+   * no scheduled job runs.
+   */
+  CRON_REDIS_URL: unsetWhenBlank(z.string().min(1)),
+  /** Key prefix for the job queue in Redis, so two deployments can share one Redis. */
+  BULLMQ_PREFIX: blankIsDefault(z.string().min(1).max(40), 'vokve'),
+  /** How many jobs one worker process runs at once. */
+  CRON_WORKER_CONCURRENCY: z.preprocess(value => (value === '' ? undefined : value), z.coerce.number().int().min(1).max(32).default(4)),
   JWT_SECRET: z.string().min(16).default('dev-only-secret-change-me-please'),
   /**
    * The secret being rotated out (RULES Z1). Tokens it signed are still

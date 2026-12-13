@@ -1,6 +1,6 @@
 import { MongoMemoryReplSet } from 'mongodb-memory-server';
 import mongoose from 'mongoose';
-import { afterAll, afterEach, beforeAll } from 'vitest';
+import { afterAll, afterEach, beforeAll, inject } from 'vitest';
 
 process.env.NODE_ENV = 'test';
 process.env.OTP_DEV_ECHO = 'true';
@@ -8,6 +8,10 @@ process.env.JWT_SECRET = 'test-secret-test-secret-test-secret';
 // The operator's door is open in tests, so the admin API can be exercised.
 process.env.ADMIN_API_KEY = 'test-admin-key-test-admin-key';
 delete process.env.REDIS_URL;
+// The job queue (BullMQ) needs a real Redis: the one `globalSetup.ts` started.
+// Each file gets its own key prefix, so no file sees another's queue.
+process.env.CRON_REDIS_URL = inject('cronRedisUrl');
+process.env.BULLMQ_PREFIX = `t${process.pid}${Math.random().toString(36).slice(2, 8)}`;
 // No reaching out to a real mail server either. A developer's own `.env`
 // carries working SMTP credentials, and every `signUpAndRegister` sends the
 // email OTP — so a full run was quietly sending hundreds of real emails and
@@ -92,6 +96,8 @@ afterEach(async () => {
 });
 
 afterAll(async () => {
+  const { closeCronQueue } = await import('../src/jobs/queue.js');
+  await closeCronQueue();
   await mongoose.disconnect();
   await replSet?.stop();
 });

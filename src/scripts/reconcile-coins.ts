@@ -43,7 +43,7 @@ import { auditCoins, type Finding } from './audit-coins.js';
 
 const MILLI = 1000;
 
-interface Write {
+export interface Write {
   userId: string;
   amountMc: number;
   title: string;
@@ -88,22 +88,74 @@ export function writesFor(findings: Finding[], only: { retro: boolean; drift: st
   return writes;
 }
 
+/**
+ * Which kinds of finding to put right. Naming neither means both; naming one
+ * means only that one — the same reading the command line has always had.
+ */
+export function reconcileScope(retro: boolean, drift: string | null): { retro: boolean; drift: string | null } {
+  const asked = retro || drift !== null;
+  return { retro: !asked || retro, drift };
+}
+
+export interface ReconcileResult {
+  apply: boolean;
+  writes: Write[];
+  /** Writes the unique index refused because an earlier run had made them. */
+  alreadyDone: string[];
+  /** What the audit finds afterwards; only checked when writing. */
+  remaining: Finding[] | null;
+  /** Findings this will not touch, because they want a person. */
+  unhandled: Finding[];
+}
+
+/** The reconcile itself, for the command below and the panel's script catalogue. */
+export async function reconcileCoins(options: { apply: boolean; retro: boolean; drift: string | null }): Promise<ReconcileResult> {
+  const findings = await auditCoins();
+  const unhandled = findings.filter(f => !['retro_payout', 'balance_drift', 'lifetime_drift'].includes(f.check));
+  const writes = writesFor(findings, { retro: options.retro, drift: options.drift });
+  const alreadyDone: string[] = [];
+
+  if (!options.apply) return { apply: false, writes, alreadyDone, remaining: null, unhandled };
+
+  for (const write of writes) {
+    try {
+      await CoinLedgerModel.create({
+        _id: newId('led'),
+        userId: write.userId,
+        amountMc: write.amountMc,
+        source: 'refund',
+        title: write.title,
+        referenceType: write.referenceType,
+        referenceId: write.referenceId,
+        actor: 'system',
+      });
+    } catch (err) {
+      // Already reconciled: the unique index is the second run's answer.
+      if ((err as { code?: number }).code === 11000) {
+        alreadyDone.push(`${write.referenceType}:${write.referenceId}`);
+        continue;
+      }
+      throw err;
+    }
+    if (write.movesBalance) {
+      await CoinBalanceModel.updateOne({ _id: write.userId }, { $inc: { balanceMc: write.amountMc } });
+    }
+  }
+  return { apply: true, writes, alreadyDone, remaining: await auditCoins(), unhandled };
+}
+
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const apply = args.includes('--apply');
   const driftFor = args.includes('--drift') ? (args[args.indexOf('--drift') + 1] ?? null) : null;
-  // Naming neither means both; naming one means only that one.
-  const asked = args.includes('--retro') || driftFor !== null;
-  const only = { retro: !asked || args.includes('--retro'), drift: driftFor };
+  const only = reconcileScope(args.includes('--retro'), driftFor);
 
-  const findings = await auditCoins();
-  const unhandled = findings.filter(f => !['retro_payout', 'balance_drift', 'lifetime_drift'].includes(f.check));
-  const writes = writesFor(findings, only);
+  const result = await reconcileCoins({ apply, ...only });
 
-  if (writes.length === 0) {
+  if (result.writes.length === 0) {
     console.log('Nothing to reconcile.');
   }
-  for (const write of writes) {
+  for (const write of result.writes) {
     const sign = write.amountMc > 0 ? '+' : '';
     console.log(
       `${apply ? 'writing' : 'would write'}  ${write.userId}  ${sign}${write.amountMc / MILLI} coins  ${write.referenceType}:${write.referenceId}` +
@@ -111,42 +163,18 @@ async function main(): Promise<void> {
     );
   }
 
-  if (apply) {
-    for (const write of writes) {
-      try {
-        await CoinLedgerModel.create({
-          _id: newId('led'),
-          userId: write.userId,
-          amountMc: write.amountMc,
-          source: 'refund',
-          title: write.title,
-          referenceType: write.referenceType,
-          referenceId: write.referenceId,
-          actor: 'system',
-        });
-      } catch (err) {
-        // Already reconciled: the unique index is the second run's answer.
-        if ((err as { code?: number }).code === 11000) {
-          console.log(`  already done: ${write.referenceType}:${write.referenceId}`);
-          continue;
-        }
-        throw err;
-      }
-      if (write.movesBalance) {
-        await CoinBalanceModel.updateOne({ _id: write.userId }, { $inc: { balanceMc: write.amountMc } });
-      }
-    }
-    const left = await auditCoins();
-    console.log(`\nDone. The audit now finds ${left.length} finding(s).`);
-    for (const finding of left) console.log(`  ${finding.check}: ${finding.userId} — ${finding.detail}`);
+  if (result.remaining) {
+    for (const reference of result.alreadyDone) console.log(`  already done: ${reference}`);
+    console.log(`\nDone. The audit now finds ${result.remaining.length} finding(s).`);
+    for (const finding of result.remaining) console.log(`  ${finding.check}: ${finding.userId} — ${finding.detail}`);
   } else {
     console.log(`\nDry run — nothing was written. Add --apply to write.`);
   }
 
-  if (unhandled.length > 0) {
-    console.log(`\n${unhandled.length} finding(s) this script will not touch, because they want a person:`);
+  if (result.unhandled.length > 0) {
+    console.log(`\n${result.unhandled.length} finding(s) this script will not touch, because they want a person:`);
     const emails = new Map((await UserModel.find({}, { email: 1 }).lean()).map(u => [u._id, u.email]));
-    for (const finding of unhandled) console.log(`  ${finding.check}: ${emails.get(finding.userId) ?? finding.userId} — ${finding.detail}`);
+    for (const finding of result.unhandled) console.log(`  ${finding.check}: ${emails.get(finding.userId) ?? finding.userId} — ${finding.detail}`);
   }
 }
 

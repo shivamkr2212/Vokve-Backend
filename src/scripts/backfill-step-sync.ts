@@ -1,3 +1,5 @@
+import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { connectMongo, disconnectMongo } from '../db/mongo.js';
 import { DeviceModel } from '../modules/devices/models.js';
 import { CoinBalanceModel } from '../modules/economy/models.js';
@@ -27,18 +29,24 @@ import { CoinBalanceModel } from '../modules/economy/models.js';
  * exist yet is skipped rather than created — nothing with no coins in it can
  * expire, and its first credit will arrive with a fresh clock anyway.
  */
-async function main(): Promise<void> {
-  const dry = process.argv.slice(2).includes('--dry');
+export interface BackfillResult {
+  /** Members with at least one install that has reported. */
+  members: number;
+  /** Wallets with no stamp yet — what a dry run would stamp. */
+  pending: number;
+  /** Wallets actually stamped; 0 on a dry run. */
+  stamped: number;
+  dry: boolean;
+}
 
+/** The backfill itself, for the command below and the panel's script catalogue. */
+export async function backfillStepSync(options: { dry: boolean }): Promise<BackfillResult> {
   const synced = await DeviceModel.aggregate<{ _id: string; at: Date }>([
     { $match: { 'stepSync.uploadedAt': { $ne: null } } },
     { $group: { _id: '$userId', at: { $max: '$stepSync.uploadedAt' } } },
   ]);
 
-  if (synced.length === 0) {
-    console.log('No install has reported yet; nothing to backfill.');
-    return;
-  }
+  if (synced.length === 0) return { members: 0, pending: 0, stamped: 0, dry: options.dry };
 
   // `lastStepSyncAt: null` also matches the documents written before the
   // field existed, which have no such key at all.
@@ -47,10 +55,7 @@ async function main(): Promise<void> {
     lastStepSyncAt: null,
   });
 
-  if (dry) {
-    console.log(`${synced.length} member(s) have reported; ${pending} wallet(s) would be stamped.`);
-    return;
-  }
+  if (options.dry) return { members: synced.length, pending, stamped: 0, dry: true };
 
   const result = await CoinBalanceModel.bulkWrite(
     synced.map(row => ({
@@ -60,14 +65,31 @@ async function main(): Promise<void> {
       },
     })),
   );
-
-  console.log(`Stamped ${result.modifiedCount} wallet(s) from ${synced.length} member(s) that have reported.`);
+  return { members: synced.length, pending, stamped: result.modifiedCount, dry: false };
 }
 
-connectMongo()
-  .then(main)
-  .catch(err => {
-    console.error(err instanceof Error ? err.message : err);
-    process.exitCode = 1;
-  })
-  .finally(disconnectMongo);
+async function main(): Promise<void> {
+  const dry = process.argv.slice(2).includes('--dry');
+  const result = await backfillStepSync({ dry });
+
+  if (result.members === 0) {
+    console.log('No install has reported yet; nothing to backfill.');
+  } else if (dry) {
+    console.log(`${result.members} member(s) have reported; ${result.pending} wallet(s) would be stamped.`);
+  } else {
+    console.log(`Stamped ${result.stamped} wallet(s) from ${result.members} member(s) that have reported.`);
+  }
+}
+
+/** Run as a command, not imported: the scheduler's catalogue imports `backfillStepSync`. */
+const runAsCommand = process.argv[1] !== undefined && fileURLToPath(import.meta.url) === resolve(process.argv[1]);
+
+if (runAsCommand) {
+  connectMongo()
+    .then(main)
+    .catch(err => {
+      console.error(err instanceof Error ? err.message : err);
+      process.exitCode = 1;
+    })
+    .finally(disconnectMongo);
+}

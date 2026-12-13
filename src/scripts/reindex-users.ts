@@ -1,3 +1,5 @@
+import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { connectMongo, disconnectMongo } from '../db/mongo.js';
 import { UserModel } from '../modules/identity/models.js';
 
@@ -27,29 +29,46 @@ import { UserModel } from '../modules/identity/models.js';
  * anybody. Afterwards is still a fix, but the people who hit it first
  * will have been told their account could not be created.
  */
+export interface ReindexResult {
+  dropped: unknown;
+  indexes: { name: string; key: unknown; sparse: boolean; unique: boolean }[];
+}
+
+/** The rebuild itself, for the command below and the panel's script catalogue. */
+export async function reindexUsers(log: (line: string) => void = () => {}): Promise<ReindexResult> {
+  const before = await UserModel.collection.indexes();
+  const phone = before.find(index => index.name === 'phone_1');
+  log(`phone index before: ${phone ? JSON.stringify(phone) : 'none'}`);
+
+  // `syncIndexes` drops indexes the schema no longer declares and
+  // creates the ones it does — which, for a definition that merely
+  // changed, means the old one goes and the new one is built.
+  const dropped = await UserModel.syncIndexes();
+  log(`dropped: ${JSON.stringify(dropped)}`);
+
+  const after = await UserModel.collection.indexes();
+  const indexes = after.map(index => ({ name: String(index.name), key: index.key, sparse: Boolean(index.sparse), unique: Boolean(index.unique) }));
+  for (const index of indexes) {
+    log(`  ${index.name}: ${JSON.stringify(index.key)}${index.sparse ? ' (sparse)' : ''}${index.unique ? ' (unique)' : ''}`);
+  }
+  return { dropped, indexes };
+}
+
 async function main(): Promise<void> {
   await connectMongo();
   try {
-    const before = await UserModel.collection.indexes();
-    const phone = before.find(index => index.name === 'phone_1');
-    console.log(`phone index before: ${phone ? JSON.stringify(phone) : 'none'}`);
-
-    // `syncIndexes` drops indexes the schema no longer declares and
-    // creates the ones it does — which, for a definition that merely
-    // changed, means the old one goes and the new one is built.
-    const dropped = await UserModel.syncIndexes();
-    console.log(`dropped: ${JSON.stringify(dropped)}`);
-
-    const after = await UserModel.collection.indexes();
-    for (const index of after) {
-      console.log(`  ${index.name}: ${JSON.stringify(index.key)}${index.sparse ? ' (sparse)' : ''}${index.unique ? ' (unique)' : ''}`);
-    }
+    await reindexUsers(line => console.log(line));
   } finally {
     await disconnectMongo();
   }
 }
 
-main().catch(error => {
-  console.error(error);
-  process.exitCode = 1;
-});
+/** Run as a command, not imported: the scheduler's catalogue imports `reindexUsers`. */
+const runAsCommand = process.argv[1] !== undefined && fileURLToPath(import.meta.url) === resolve(process.argv[1]);
+
+if (runAsCommand) {
+  main().catch(error => {
+    console.error(error);
+    process.exitCode = 1;
+  });
+}

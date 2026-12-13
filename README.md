@@ -10,7 +10,20 @@ docker compose up -d          # mongo (replica set rs0) + redis
 npm install
 npm run seed                  # exercises, templates, app_releases, app_config defaults
 npm run dev                   # http://localhost:3000/v1
+npm run dev:worker            # second terminal: runs the scheduled jobs
 ```
+
+Scheduled jobs (the nightly coin sweeps, the hourly jobs, hydration reminders, "Run now" in the panel) run on BullMQ in a **separate worker process**, not in the API. Both need Redis (`REDIS_URL`; the compose file starts one): start Redis, then `npm run dev` and `npm run dev:worker`. Without Redis the API still serves, but nothing scheduled runs and the panel's Scheduled jobs page shows the worker offline.
+
+In production the worker runs under PM2 next to the API:
+
+```sh
+npm run build
+pm2 start dist/worker.js --name vokve-worker --kill-timeout 60000 --update-env   # first time
+pm2 reload vokve-worker --update-env                                              # every deploy (the workflow does this)
+```
+
+`pm2 reload` lets the jobs that are running finish before the old worker exits (SIGTERM → `worker.close()`). The `--kill-timeout 60000` matters: PM2 otherwise kills the old process 1.6s after SIGTERM, which would cut off any long job on every reload.
 
 Transactions need a replica set — the compose file initialises `rs0`. Atlas is already one; for Atlas set `MONGODB_URI` to the SRV string and drop the `replicaSet`/`directConnection` params.
 

@@ -151,6 +151,16 @@ export const PERMISSION_GROUPS = [
     ],
   },
   {
+    key: 'jobs',
+    label: 'Scheduled jobs',
+    permissions: [
+      { key: 'jobs.view', label: 'see scheduled jobs, scripts and their run history' },
+      { key: 'jobs.run', label: 'run a job or script now' },
+      { key: 'jobs.edit', label: 'create, reschedule, pause or delete scheduled jobs' },
+      { key: 'jobs.dangerous', label: 'run or schedule scripts that move coins, delete data or change config' },
+    ],
+  },
+  {
     key: 'team',
     label: 'Team',
     permissions: [
@@ -255,7 +265,8 @@ export const PERMISSION_PRESETS: Array<{ key: string; label: string; forRole: Ar
     label: 'Operations manager',
     forRole: ['manager'],
     permissions: ALL_PERMISSIONS.filter(
-      p => !['config.edit', 'steps.edit', 'releases.edit', 'appicon.edit', 'maintenance.edit', 'catalogue.delete', 'nutrition.delete', 'challenges.delete'].includes(p),
+      p => !['config.edit', 'steps.edit', 'releases.edit', 'appicon.edit', 'maintenance.edit', 'catalogue.delete', 'nutrition.delete', 'challenges.delete',
+        'jobs.edit', 'jobs.dangerous'].includes(p),
     ),
   },
 ];
@@ -556,6 +567,22 @@ export const ROUTE_PERMISSIONS: Record<string, RouteRule> = {
   'PUT /admin/app-icon': 'appicon.edit',
   'POST /admin/app-icon/schedule': 'appicon.edit',
   'DELETE /admin/app-icon/schedule/:windowId': 'appicon.edit',
+
+  // ─── Scheduled jobs (admin/cron.routes.ts) ───────────────────────────────
+  // A danger script also needs `jobs.dangerous`, checked in the service
+  // against the script the request is about.
+  'GET /admin/cron': 'jobs.view',
+  'GET /admin/cron/jobs/:jobId': 'jobs.view',
+  'POST /admin/cron/jobs': 'jobs.edit',
+  'PUT /admin/cron/jobs/:jobId': 'jobs.edit',
+  'POST /admin/cron/jobs/:jobId/reset': 'jobs.edit',
+  'DELETE /admin/cron/jobs/:jobId': 'jobs.edit',
+  'POST /admin/cron/jobs/:jobId/run': 'jobs.run',
+  'POST /admin/cron/scripts/:scriptKey/run': 'jobs.run',
+  'GET /admin/cron/runs': 'jobs.view',
+  'GET /admin/cron/runs/:runId': 'jobs.view',
+  // The schedule builder's live preview, for whoever can see or edit a schedule.
+  'POST /admin/cron/preview': ['jobs.view', 'jobs.edit'],
 };
 
 /** The words a refusal uses for a rule: "refund an order", or the first of several. */
