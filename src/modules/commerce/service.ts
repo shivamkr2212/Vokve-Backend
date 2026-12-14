@@ -71,6 +71,7 @@ import {
 } from './models.js';
 import { attemptRefund, queueRefund, type RefundOutcome } from './refunds.service.js';
 import { departmentOfShelf, ensureShelves, listDepartmentRows, listedOn, placementsOf } from './shelves.js';
+import { blockedIdsOf } from '../account/blocks.service.js';
 
 // ─── Config ────────────────────────────────────────────────────────────────
 
@@ -892,9 +893,9 @@ function toReview(row: ReviewRow, readerId: string | null): Review {
 }
 
 /** The newest published photos on an item, and how many there are — the "Customer photos" strip (D-130). */
-async function customerPhotos(itemId: string, readerId: string | null, limit = 12): Promise<{ photos: ReviewPage['photos']; photoCount: number }> {
+async function customerPhotos(itemId: string, readerId: string | null, blocked: string[] = [], limit = 12): Promise<{ photos: ReviewPage['photos']; photoCount: number }> {
   const [result] = await ReviewModel.aggregate<{ latest: { _id: string; id: string }[]; total: { n: number }[] }>([
-    { $match: { itemId, 'photos.status': 'approved', ...shownTo(readerId) } },
+    { $match: { itemId, 'photos.status': 'approved', ...shownTo(readerId, blocked) } },
     { $unwind: '$photos' },
     { $match: { 'photos.status': 'approved' } },
     { $sort: { 'photos.at': -1, _id: 1 } },
@@ -995,29 +996,34 @@ async function recomputeRating(itemId: string): Promise<void> {
 
 /**
  * The reviews a reader is shown (D-140): their own whatever happens to it,
- * and anybody else's that is not hidden and that they have not reported. A
- * report takes the review away from its reporter at once; enough of them
- * take it away from everyone until the team looks.
+ * and anybody else's that is not hidden, that they have not reported, and
+ * whose writer they have not blocked (D-144). A report takes the review
+ * away from its reporter at once; enough of them take it away from everyone
+ * until the team looks.
  *
  * The stars still count while a review is hidden. The words are the
  * problem, and a review the team takes down is recounted then.
  */
-function shownTo(readerId: string | null): Record<string, unknown> {
-  const others = { hiddenAt: null, ...(readerId ? { 'reports.userId': { $ne: readerId } } : {}) };
+function shownTo(readerId: string | null, blocked: string[] = []): Record<string, unknown> {
+  const others = {
+    hiddenAt: null,
+    ...(readerId ? { 'reports.userId': { $ne: readerId } } : {}),
+    ...(blocked.length > 0 ? { userId: { $nin: blocked } } : {}),
+  };
   return readerId ? { $or: [{ userId: readerId }, others] } : others;
 }
 
 export async function listReviews(itemId: string, readerId: string | null, sort: ReviewSort = 'recent', cursor?: string, limit = 10): Promise<ReviewPage> {
-  const exists = await ShopItemModel.exists({ _id: itemId, active: true });
+  const [exists, blocked] = await Promise.all([ShopItemModel.exists({ _id: itemId, active: true }), blockedIdsOf(readerId)]);
   if (!exists) throw Errors.notFound('That item');
   const offset = offsetOf(cursor);
   const [rows, summary, mine] = await Promise.all([
-    ReviewModel.find({ itemId, ...shownTo(readerId) }).sort(REVIEW_SORTS[sort]).skip(offset).limit(limit + 1).lean(),
+    ReviewModel.find({ itemId, ...shownTo(readerId, blocked) }).sort(REVIEW_SORTS[sort]).skip(offset).limit(limit + 1).lean(),
     summarise(itemId),
     readerId ? ReviewModel.findOne({ itemId, userId: readerId }).lean() : null,
   ]);
   const page = rows.slice(0, limit);
-  const [strip, rules] = await Promise.all([offset === 0 ? customerPhotos(itemId, readerId) : Promise.resolve(null), photoRules()]);
+  const [strip, rules] = await Promise.all([offset === 0 ? customerPhotos(itemId, readerId, blocked) : Promise.resolve(null), photoRules()]);
   return reviewPageSchema.parse({
     data: page.map(r => toReview(r as unknown as ReviewRow, readerId)),
     nextCursor: rows.length > limit ? cursorFor(offset + limit) : null,

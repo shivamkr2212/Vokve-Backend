@@ -5,6 +5,7 @@ import { newId } from '../../lib/ids.js';
 import { assertNoRudeWords } from '../../lib/wordFilter.js';
 import { ShopItemModel, ShopQuestionModel } from './models.js';
 import { authorNameFor } from './service.js';
+import { blockedIdsOf } from '../account/blocks.service.js';
 
 /**
  * Questions about a product (RULES R22, D-128).
@@ -41,6 +42,7 @@ export function toQuestion(row: QuestionRow, readerId: string | null): ShopQuest
     answeredAt: row.status === 'answered' && row.answeredAt ? row.answeredAt.toISOString() : null,
     status: row.status,
     mine: Boolean(readerId && row.userId === readerId),
+    byMember: Boolean(row.userId),
   });
 }
 
@@ -55,17 +57,23 @@ async function assertOnSale(itemId: string): Promise<void> {
   if (!(await ShopItemModel.exists({ _id: itemId, active: true }))) throw Errors.notFound('That item');
 }
 
-/** The answered questions, newest answer first — and, on the first page, the reader's own that are not public. */
+/**
+ * The answered questions, newest answer first — and, on the first page, the
+ * reader's own that are not public. A member the reader blocked asks
+ * nothing here (D-144).
+ */
 export async function listQuestions(itemId: string, readerId: string | null, cursor?: string, limit = 10): Promise<ShopQuestionPage> {
-  await assertOnSale(itemId);
+  const [, blocked] = await Promise.all([assertOnSale(itemId), blockedIdsOf(readerId)]);
   const offset = offsetOf(cursor);
+  // `$nin` keeps the team's own Q&As, whose asker is null.
+  const shown = { itemId, status: 'answered', ...(blocked.length > 0 ? { userId: { $nin: blocked } } : {}) };
   const [answered, total, mine] = await Promise.all([
-    ShopQuestionModel.find({ itemId, status: 'answered' })
+    ShopQuestionModel.find(shown)
       .sort({ answeredAt: -1, _id: 1 })
       .skip(offset)
       .limit(limit + 1)
       .lean<QuestionRow[]>(),
-    ShopQuestionModel.countDocuments({ itemId, status: 'answered' }),
+    ShopQuestionModel.countDocuments(shown),
     offset === 0 && readerId
       ? ShopQuestionModel.find({ itemId, userId: readerId, status: { $ne: 'answered' } })
           .sort({ createdAt: -1 })

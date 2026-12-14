@@ -11,6 +11,7 @@ import {
 import { addDays, localDayOf, localHourOf, localMidnightUtc, type IsoDate } from '../../lib/dates.js';
 import { logger } from '../../lib/logger.js';
 import { DELETED_MEMBER, publicName } from '../../lib/names.js';
+import { BLOCKED_MEMBER, blockedIdsOf } from '../account/blocks.service.js';
 import { ActivityDailyModel } from '../activity/models.js';
 import { ChallengeCompletionModel } from '../challenges/models.js';
 import { periodOf } from '../challenges/service.js';
@@ -148,11 +149,14 @@ export async function getBoard(userId: string, page: BoardPage = {}, now = new D
   const offset = Math.min(Math.max(0, Math.trunc(page.offset ?? 0)), size);
   const limit = Math.min(Math.max(1, Math.trunc(page.limit ?? size)), size - offset || 1);
 
-  const [top, ranked, mine] = await Promise.all([
+  const [top, ranked, mine, blockedIds] = await Promise.all([
     LeaderboardScoreModel.find(scored).sort(RANKED).skip(offset).limit(limit).lean(),
     LeaderboardScoreModel.countDocuments(scored),
     LeaderboardScoreModel.findById(`${week.id}:${country}:${userId}`).lean(),
+    blockedIdsOf(userId),
   ]);
+  // Somebody the reader blocked keeps their place, without a name or a face (D-144).
+  const blocked = new Set(blockedIds);
   const people = new Map(
     (await UserModel.find({ _id: { $in: top.map(row => row.userId) } }, { name: 1, avatarUrl: 1, deletedAt: 1 }).lean())
       .map(u => [u._id, u]),
@@ -163,16 +167,19 @@ export async function getBoard(userId: string, page: BoardPage = {}, now = new D
     const rank = offset + index + 1;
     const tier = tierFor(config, rank);
     const person = people.get(row.userId);
+    const isBlocked = blocked.has(row.userId);
+    const shown = person && !person.deletedAt;
     return {
       id: row.userId,
-      name: person && !person.deletedAt ? publicName(person.name) : DELETED_MEMBER,
+      name: isBlocked ? BLOCKED_MEMBER : shown ? publicName(person.name) : DELETED_MEMBER,
       location,
       rank,
       coins: tier?.coins ?? 0,
       perk: tier?.perks.join(' + ') ?? '',
-      avatarUrl: person && !person.deletedAt ? person.avatarUrl ?? null : null,
+      avatarUrl: shown && !isBlocked ? person.avatarUrl ?? null : null,
       isCurrentUser: row.userId === userId,
       score: row.score,
+      blocked: isBlocked,
     };
   });
 

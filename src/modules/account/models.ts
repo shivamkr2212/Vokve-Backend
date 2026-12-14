@@ -123,10 +123,42 @@ const ticketSchema = new Schema(
       osVersion: String,
       deviceId: String,
     },
+    /**
+     * A member's name, photo or question reported from the app (D-144):
+     * what it is about, so a second report of the same thing while this one
+     * is open adds nothing. Never shown back to the reporter.
+     */
+    report: {
+      type: new Schema({
+        kind: { type: String, enum: ['question', 'member'], required: true },
+        ref: { type: String, required: true },
+        memberId: { type: String, default: null },
+      }, { _id: false }),
+      default: undefined,
+    },
   },
   { timestamps: true, collection: 'support_tickets' },
 );
 ticketSchema.index({ userId: 1, createdAt: -1 });
 ticketSchema.index({ reference: 1 }, { unique: true });
 ticketSchema.index({ status: 1, createdAt: -1 });
+ticketSchema.index({ userId: 1, 'report.kind': 1, 'report.ref': 1 }, { partialFilterExpression: { report: { $exists: true } } });
 export const SupportTicketModel = model('SupportTicket', ticketSchema);
+
+/**
+ * One member blocking another (D-144, RULES R29). The blocker stops seeing
+ * the other's reviews, review photos and questions, and the other's name and
+ * photo on leaderboards and challenges. Nobody is told; nothing the blocked
+ * member does changes.
+ */
+const memberBlockSchema = new Schema(
+  {
+    _id: { type: String, required: true },
+    userId: { type: String, required: true },
+    blockedUserId: { type: String, required: true },
+  },
+  { timestamps: { createdAt: true, updatedAt: false }, collection: 'member_blocks' },
+);
+memberBlockSchema.index({ userId: 1, blockedUserId: 1 }, { unique: true });
+memberBlockSchema.index({ blockedUserId: 1 });
+export const MemberBlockModel = model('MemberBlock', memberBlockSchema);

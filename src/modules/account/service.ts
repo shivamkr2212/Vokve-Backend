@@ -59,7 +59,7 @@ import { FoodEntryModel, FoodItemModel, NutritionProfileModel } from '../nutriti
 import { VitalReadingModel } from '../vitals/models.js';
 import { streakFigures } from '../streak/service.js';
 import { WorkoutModel } from '../training/models.js';
-import { AccountPrivacyModel, MediaModel, SupportFaqModel, SupportGuideSectionModel, SupportTicketModel } from './models.js';
+import { AccountPrivacyModel, MediaModel, MemberBlockModel, SupportFaqModel, SupportGuideSectionModel, SupportTicketModel } from './models.js';
 import { toUser } from '../identity/serialize.js';
 
 // ─── Level and tiers (RULES P4) ────────────────────────────────────────────
@@ -675,6 +675,9 @@ export async function purgeAccount(userId: string): Promise<void> {
     AddressModel.updateMany({ userId }, { $set: { deletedAt: new Date() } }),
     NotificationModel.deleteMany({ userId }),
     SupportTicketModel.deleteMany({ userId }),
+    // Whom they blocked, and every block of them (D-144): a "Deleted member"
+    // left on somebody's blocked list is a name nobody can act on.
+    MemberBlockModel.deleteMany({ $or: [{ userId }, { blockedUserId: userId }] }),
     AccountPrivacyModel.deleteOne({ _id: userId }),
     MediaModel.deleteMany({ userId }),
     // Their review photos went with the media above (D-130); the reviews stop naming them.
@@ -864,6 +867,8 @@ export async function createTicket(
   userId: string,
   body: z.infer<typeof ticketBody>,
   meta: { appVersion?: string; platform?: string; osVersion?: string; deviceId?: string },
+  /** Set when the app reported a member or a question (D-144); never shown back. */
+  report?: { kind: 'question' | 'member'; ref: string; memberId: string | null },
 ): Promise<SupportTicket> {
   const now = new Date();
   const [row] = await SupportTicketModel.create([{
@@ -875,6 +880,7 @@ export async function createTicket(
     status: 'open',
     messages: [{ id: newId('msg'), from: 'user', body: body.message, createdAt: now }],
     context: { appVersion: meta.appVersion, platform: meta.platform, osVersion: meta.osVersion, deviceId: meta.deviceId },
+    ...(report ? { report } : {}),
   }]);
   await AuditLogModel.create({ actorType: 'user', actorId: userId, deviceId: meta.deviceId, action: 'support.ticket_opened', subjectType: 'ticket', subjectId: row!._id });
   return toTicket(row!.toObject() as unknown as TicketRow);

@@ -19,6 +19,7 @@ import { addDays, formatDay, formatDayRange, localDayOf, localMidnightUtc, type 
 import { Errors } from '../../lib/errors.js';
 import { logger } from '../../lib/logger.js';
 import { DELETED_MEMBER, publicName } from '../../lib/names.js';
+import { BLOCKED_MEMBER, blockedIdsOf } from '../account/blocks.service.js';
 import { ActivityDailyModel } from '../activity/models.js';
 import { credit } from '../economy/service.js';
 import { UserModel, UserSettingsModel } from '../identity/models.js';
@@ -565,15 +566,18 @@ export async function getChallengeDetail(
     focusOf(userId, def, period, anchor, today, timeZone, progress, stepGoal, upcoming),
   ]);
 
-  const people = new Map(
-    (await UserModel.find({ _id: { $in: [...top.map(row => row._id), userId] } }, { name: 1, avatarUrl: 1, deletedAt: 1 }).lean())
-      .map(user => [user._id, user]),
-  );
+  const [people, blocked] = await Promise.all([
+    UserModel.find({ _id: { $in: [...top.map(row => row._id), userId] } }, { name: 1, avatarUrl: 1, deletedAt: 1 }).lean()
+      .then(rows => new Map(rows.map(user => [user._id, user]))),
+    blockedIdsOf(userId).then(ids => new Set(ids)),
+  ]);
+  // Somebody the reader blocked keeps their place, without a name or a face (D-144).
   const named = (id: string) => {
+    if (blocked.has(id)) return { name: BLOCKED_MEMBER, avatarUrl: null, blocked: true };
     const person = people.get(id);
     return person && !person.deletedAt
-      ? { name: publicName(person.name), avatarUrl: person.avatarUrl ?? null }
-      : { name: DELETED_MEMBER, avatarUrl: null };
+      ? { name: publicName(person.name), avatarUrl: person.avatarUrl ?? null, blocked: false }
+      : { name: DELETED_MEMBER, avatarUrl: null, blocked: false };
   };
 
   const standings = top.map((row, index) => ({

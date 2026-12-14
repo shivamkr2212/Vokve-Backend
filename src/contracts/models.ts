@@ -1138,6 +1138,32 @@ export type Review = z.infer<typeof reviewSchema>;
 export const reviewReportReasonSchema = z.enum(['offensive', 'spam', 'personal_info', 'not_about_product', 'other']);
 export type ReviewReportReason = z.infer<typeof reviewReportReasonSchema>;
 
+/**
+ * Blocking another member (D-144, RULES R29). The app names who to block by
+ * what it was shown — a review, an answered question, or a place on a
+ * leaderboard or a challenge — never by an account it was not given.
+ */
+export const blockTargetKindSchema = z.enum(['review', 'question', 'member']);
+export type BlockTargetKind = z.infer<typeof blockTargetKindSchema>;
+
+/**
+ * Somebody the reader has blocked. `id` is the block's own, for unblocking:
+ * a block made from a review must not hand back the writer's account id.
+ */
+export const blockedMemberSchema = z.object({
+  id: z.string(),
+  /** "Rahul V." — how public lists name anyone. */
+  name: z.string(),
+  avatarUrl: z.string().nullable().default(null),
+  /** ISO-8601. */
+  blockedAt: z.string(),
+});
+export type BlockedMember = z.infer<typeof blockedMemberSchema>;
+
+/** Why a member's name or photo, or a product question, is reported (D-144). */
+export const memberReportReasonSchema = z.enum(['offensive', 'spam', 'personal_info', 'other']);
+export type MemberReportReason = z.infer<typeof memberReportReasonSchema>;
+
 export const reviewSummarySchema = ratingSummarySchema.extend({
   /** How many reviews gave one star, two, … five — in that order. */
   histogram: z.array(z.number().int().nonnegative()).length(5),
@@ -1321,6 +1347,11 @@ export const shopQuestionSchema = z.object({
   status: z.enum(['pending', 'answered', 'rejected']),
   /** The reader asked it. */
   mine: z.boolean(),
+  /**
+   * A member asked it, so it can be reported and its asker blocked
+   * (D-144). False for a Q&A the team added itself.
+   */
+  byMember: z.boolean().default(true),
 });
 export type ShopQuestion = z.infer<typeof shopQuestionSchema>;
 
@@ -1777,6 +1808,8 @@ export const challengeParticipantSchema = z.object({
   /** Whether they have already reached the goal this period. */
   completed: z.boolean().default(false),
   isCurrentUser: z.boolean().default(false),
+  /** The reader blocked them (D-144): named "Blocked member", no photo. */
+  blocked: z.boolean().default(false),
 });
 export type ChallengeParticipant = z.infer<typeof challengeParticipantSchema>;
 
@@ -2333,6 +2366,8 @@ export const leaderboardEntrySchema = z.object({
   isCurrentUser: z.boolean().default(false),
   /** The week's score (RULES L3) — what the rank was won with. */
   score: z.number().nonnegative().default(0),
+  /** The reader blocked them (D-144): named "Blocked member", no photo, rank kept. */
+  blocked: z.boolean().default(false),
 });
 export type LeaderboardEntry = z.infer<typeof leaderboardEntrySchema>;
 

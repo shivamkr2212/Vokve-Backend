@@ -18,6 +18,8 @@ import {
   removeAvatar, replyBody, replyToTicket, scheduleDeletion, setAvatar, signOutOtherSessions, supportHome, ticketBody, updatePrivacy,
 } from './service.js';
 import { checkPhone, phoneCheckBody, phoneVerifyBody, verifyPhone } from './phone.service.js';
+import { blockBody, blockMember, listBlocks, unblockMember } from './blocks.service.js';
+import { memberReportBody, reportMember } from './reports.service.js';
 
 export const accountRouter = Router();
 
@@ -260,6 +262,37 @@ accountRouter.post(
 accountRouter.delete('/me/deletion', async (req, res) => {
   res.json(await cancelDeletion(req.ctx.userId!, { deviceId: req.ctx.deviceId }));
 });
+
+// ─── Blocking and reporting other members (D-144, RULES R29) ───────────────
+
+accountRouter.get('/me/blocks', async (req, res) => {
+  res.json({ data: await listBlocks(req.ctx.userId!) });
+});
+
+accountRouter.post(
+  '/me/blocks',
+  rateLimit({ name: 'member-block-user', max: 60, windowSeconds: 3600, by: 'user' }),
+  validate('body', blockBody),
+  async (req, res) => {
+    res.json(await blockMember(req.ctx.userId!, req.body));
+  },
+);
+
+accountRouter.delete('/me/blocks/:id', async (req, res) => {
+  await unblockMember(req.ctx.userId!, String(req.params.id));
+  res.json({ ok: true });
+});
+
+accountRouter.post(
+  '/me/reports',
+  rateLimit({ name: 'member-report-user', max: 20, windowSeconds: 3600, by: 'user' }),
+  validate('body', memberReportBody),
+  async (req, res) => {
+    res.json(await reportMember(req.ctx.userId!, req.body, {
+      appVersion: req.ctx.appVersion, platform: req.ctx.platform, osVersion: req.ctx.osVersion, deviceId: req.ctx.deviceId,
+    }));
+  },
+);
 
 // ─── Support ───────────────────────────────────────────────────────────────
 
