@@ -126,7 +126,6 @@ export const stepsConfigPatch = z
             impossibleDailySteps: z.number().int().min(1000).max(1_000_000),
             maxStepsPerMinute: z.number().int().min(60).max(1000),
             untimedShare: ratio,
-            suspectShareHard: ratio,
             nightShare: ratio,
             unaccountedShare: z.number().min(0.01).max(1),
             /** Null until the shadow period says what honest phones send (A12). */

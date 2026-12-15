@@ -71,17 +71,34 @@ const flagsOn = async (userId: string, localDay: string) =>
   (await FraudFlagModel.find({ userId, localDay }).lean()).map(f => `${f.kind}:${f.severity}`);
 
 describe('fraud: a count no body produced (RULES A24)', () => {
-  it('refuses a minute nobody could have walked', async () => {
+  it('leaves out a minute nobody could have walked, and the rest of the day stands (D-145)', async () => {
     const { session, key } = await attested();
-    // 10 minutes of 400 steps: 6.6 steps a second, held for a minute at a time.
-    const { res, date } = await send(session, key, { deviceSteps: 4_000, walkingMinutes: 10, perMinute: 400 });
+    // A 50-minute walk, then two minutes of 400 steps: 6.6 steps a second,
+    // held for a minute at a time. Those two minutes go; the walk does not.
+    const { res, date } = await send(session, key, { deviceSteps: 5_800, minuteSteps: [...Array(50).fill(100), 400, 400] });
 
     expect(res.status).toBe(200);
-    expect(res.body.day).toMatchObject({ steps: 4_000, verifiedSteps: 0, verified: false });
+    expect(res.body.day).toMatchObject({ steps: 5_800, verifiedSteps: 5_000, verified: true });
     const day = await ActivityDailyModel.findById(`${session.userId}:${date}`).lean();
-    expect(day?.hardRejects).toContain('cadence_impossible');
-    expect(day?.layers?.L2).toBe(0);
-    expect(await flagsOn(session.userId, date)).toContain('cadence_impossible:hard');
+    expect(day?.hardRejects).toEqual([]);
+    expect(day?.layers?.L2).toBe(40);
+    expect(day?.breakdown?.devices?.[0]?.cut).toMatchObject({ steps: 800, impossible: 2, minutes: 2 });
+    const flags = await flagsOn(session.userId, date);
+    expect(flags).toContain('cadence_impossible:soft');
+    expect(flags).toContain('steps_cut:info');
+
+    const report = (await request(app).get(`/v1/activity/sources?date=${date}`).set(authed(session))).body;
+    expect(report.explanation).toContain('800 steps from 2 minutes with more steps than anyone walks in a minute are left out.');
+  });
+
+  it('steps the phone’s own checks flagged cost themselves, however many — the rest stands (D-145)', async () => {
+    const { session, key } = await attested();
+    // Most of the day flagged (it used to refuse the day past half).
+    const { res, date } = await send(session, key, { deviceSteps: 6_400, suspectSteps: 4_000 });
+    expect(res.body.day).toMatchObject({ steps: 6_400, verifiedSteps: 2_400, verified: true });
+    const day = await ActivityDailyModel.findById(`${session.userId}:${date}`).lean();
+    expect(day?.hardRejects).toEqual([]);
+    expect(await flagsOn(session.userId, date)).toContain('suspect_motion:soft');
   });
 
   it('a brisk walk at a human cadence is not touched', async () => {
@@ -119,14 +136,17 @@ describe('fraud: a total the minutes do not account for (RULES A24)', () => {
     expect(res.body.day.steps).toBe(44_000);
   });
 
-  it('refuses it outright once the operator turns the hard share on', async () => {
+  it('leaves those steps out once the operator turns the hard share on — what the minutes hold stands (D-145)', async () => {
     await setConfig('activity', { thresholds: { unaccountedShareHard: 0.5 } });
     const { session, key } = await attested();
     const { res, date } = await send(session, key, { deviceSteps: 44_000, walkingMinutes: 20, perMinute: 100 });
 
-    expect(res.body.day.verifiedSteps).toBe(0);
+    expect(res.body.day).toMatchObject({ steps: 44_000, verifiedSteps: 2_000, verified: true });
     const day = await ActivityDailyModel.findById(`${session.userId}:${date}`).lean();
-    expect(day?.hardRejects).toContain('steps_unaccounted');
+    expect(day?.hardRejects).toEqual([]);
+    expect(day?.breakdown?.devices?.[0]?.cut).toMatchObject({ steps: 42_000, unplaced: 42_000 });
+    expect(await FraudFlagModel.findOne({ userId: session.userId, localDay: date, kind: 'steps_unaccounted' }).lean())
+      .toMatchObject({ severity: 'soft', details: { cut: 42_000 } });
   });
 
   it('leaves an honest recovery alone — a backlog is not an unaccounted count', async () => {
@@ -179,15 +199,20 @@ describe('fraud: evidence switched off (RULES A25)', () => {
     expect(await flagsOn(session.userId, date)).toContain('motion_absent:soft');
   });
 
-  it('refuses a day with no minutes, no motion and no source behind it', async () => {
+  it('a day with no minutes, no motion and no source behind it keeps only what such a day may claim (D-145)', async () => {
     const { session, key } = await attested();
     const { res, date } = await send(session, key, {
       deviceSteps: 30_000, minutesStatus: 'disabled', motionStatus: 'disabled', checksEnabled: false,
     });
 
-    expect(res.body.day).toMatchObject({ steps: 30_000, verifiedSteps: 0, verified: false });
+    expect(res.body.day).toMatchObject({ steps: 30_000, verifiedSteps: 2_000, verified: true });
     const day = await ActivityDailyModel.findById(`${session.userId}:${date}`).lean();
-    expect(day?.hardRejects).toContain('no_corroboration');
+    expect(day?.hardRejects).toEqual([]);
+    expect(day?.breakdown?.devices?.[0]?.cut).toMatchObject({ steps: 28_000, uncorroborated: 28_000 });
+    expect(await flagsOn(session.userId, date)).toContain('no_corroboration:soft');
+
+    const report = (await request(app).get(`/v1/activity/sources?date=${date}`).set(authed(session))).body;
+    expect(report.explanation).toContain('28,000 steps past the 2,000 a day with no minute-by-minute record or motion can claim are left out.');
   });
 
   it('still counts a small day a phone could not sample', async () => {
@@ -337,8 +362,7 @@ describe('fraud: the review queue (RULES A27)', () => {
     const res = await request(app).post(`/v1/admin/users/${session.userId}/days/${date}/rescore`).set(ADMIN).send({});
     expect(res.status).toBe(200);
     expect(res.body.before.verified).toBe(true);
-    expect(res.body.after).toMatchObject({ verified: false });
-    expect(res.body.after.hardRejects).toContain('steps_unaccounted');
+    expect(res.body.after).toMatchObject({ verified: true, verifiedSteps: 2_000, hardRejects: [] });
     expect(await AuditLogModel.countDocuments({ action: 'fraud.rescore', subjectId: session.userId })).toBe(1);
     expect((await request(app).post(`/v1/admin/users/${session.userId}/days/not-a-day/rescore`).set(ADMIN).send({})).status).toBe(404);
   });

@@ -240,8 +240,16 @@ export async function rollupDay(userId: string, localDay: string, now = new Date
               },
               verified: device.verified,
               verifiedSteps: device.verifiedSteps,
-              // What the motion samples cost the day, minute by minute (D-139).
-              motionCut: { steps: device.motionCut.steps, shake: device.motionCut.shake, still: device.motionCut.still, minutes: device.motionCut.minutes.length },
+              // What the day's problems cost it, and why (D-139, D-145).
+              cut: {
+                steps: device.cut.steps,
+                shake: device.cut.shake,
+                still: device.cut.still,
+                impossible: device.cut.impossible,
+                unplaced: device.cut.unplaced,
+                uncorroborated: device.cut.uncorroborated,
+                minutes: device.cut.minutes.length,
+              },
               displaySteps: device.displaySteps,
               plausibility: device.plausibility,
               layers: device.layers,

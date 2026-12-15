@@ -10,11 +10,13 @@ import {
 } from './snapshot.js';
 
 /**
- * Flag kinds that send a day to a person before its coins are paid (A27,
- * D-139): the phone looked shaken for part of the day — the minutes around
- * it are already left out, and whether the rest is honest is a judgement.
+ * Flag kinds that send a day to a person before its coins are paid (A27):
+ * the phone looked shaken through most of the day. The shaken minutes are
+ * already left out; whether the rest is honest is a judgement. A sample or
+ * two shaken does not wait for anybody (D-145) — a member who ran for a bus
+ * loses those minutes and nothing else.
  */
-export const REVIEW_FLAG_KINDS: readonly string[] = ['shake_windows'];
+export const REVIEW_FLAG_KINDS: readonly string[] = ['motion_shaken'];
 
 /** Every kind that says a day's phone was shaken: what ⚙ `motion.shakeRepeatDays` counts. */
 export const SHAKE_FLAG_KINDS: readonly string[] = ['shake_windows', 'motion_shaken', 'shake_repeated'];
@@ -24,6 +26,14 @@ export const SHAKE_FLAG_KINDS: readonly string[] = ['shake_windows', 'motion_sha
  * a day's snapshots proved. No single check catches fake steps; each layer
  * scores 0–100, a layer with nothing to judge stays out of the mean, and a
  * hard flag makes the day unverified whatever the score.
+ *
+ * A problem with a time in the day costs that time, never the day (D-145):
+ * a shaken or still motion sample, a minute nobody could have walked, steps
+ * no minute holds, a day with no evidence past what such a day may claim —
+ * each is left out (`DayCut`) and the rest verifies. Only what says the
+ * phone itself cannot be believed refuses the whole day: its key, its
+ * bootloader, Play's verdict, an emulator, a key on another account, a clock
+ * set ahead, a total no body could walk.
  *
  * Shadow mode (RULES T9, D-05) is not decided here: these always say what
  * they found. Whether a finding costs anybody anything is the caller's call.
@@ -79,24 +89,30 @@ export interface HistoryDay {
 }
 
 /**
- * What the motion samples cost a device's day (D-139): the steps of the
- * minutes around each sample that did not look like walking, left out of
- * what verifies while the rest of the day stands — Sweatcoin's way, rather
- * than refusing the day for a few bad samples.
+ * What a device's day lost to its problems, and why (D-139, D-145): the
+ * steps of the minutes around each motion sample that did not look like
+ * walking, the minutes nobody could have walked, the steps no minute holds
+ * once there are too many of them, and what a day with no evidence claims
+ * past its allowance. Left out of what verifies while the rest of the day
+ * stands — Sweatcoin's way, rather than refusing the day.
  */
-export interface MotionCut {
+export interface DayCut {
   /** Left out of what this device verifies. */
   steps: number;
   /** Of the phone's own clean count, what was left out — what the phones' union subtracts. */
   phoneSteps: number;
-  /** The samples that cost them. */
+  /** The motion samples that cost minutes (A16). */
   shake: number;
   still: number;
-  /** The epoch minutes left out; empty when they could not be placed and a share was taken instead. */
+  /** Minutes above ⚙ `maxStepsPerMinute`, left out (A24). */
+  impossible: number;
+  /** Steps no minute holds, left out past ⚙ `unaccountedShareHard` (A24). */
+  unplaced: number;
+  /** Steps past ⚙ `uncorroboratedSteps` on a day with no evidence at all (A25). */
+  uncorroborated: number;
+  /** The epoch minutes left out; empty when none could be placed and a share was taken instead. */
   minutes: number[];
 }
-
-const NO_CUT: MotionCut = { steps: 0, phoneSteps: 0, shake: 0, still: 0, minutes: [] };
 
 interface MotionReading {
   stepWindows: number;
@@ -129,45 +145,101 @@ function readMotion(motion: DeviceDayEvidence['motion'], t: ActivityConfig['thre
 }
 
 /**
- * A sample is ten seconds standing for its whole sampling interval, so a bad
- * one costs the minutes from half an interval before it to half an interval
- * after (⚙ `tracker.motionSampling.intervalMinutes`). Without minutes to
- * place them in — or samples to place — the bad samples' share of the count
- * is left out instead.
+ * What the day's problems cost it (D-145), from the parts the layers found.
+ *
+ * - A motion sample is ten seconds standing for its whole sampling interval,
+ *   so a bad one costs the minutes from half an interval before it to half
+ *   an interval after (⚙ `tracker.motionSampling.intervalMinutes`). Without
+ *   minutes to place them in — or samples to place — the bad samples' share
+ *   of the count is left out instead.
+ * - A minute above ⚙ `maxStepsPerMinute` costs that minute; a day stored
+ *   before its minutes were kept knows only its busiest one, and loses that.
+ * - Steps no minute holds, past ⚙ `unaccountedShareHard`, are left out: they
+ *   have no time to be judged by. Only the phone's own count holds them.
+ * - A day with no evidence at all keeps ⚙ `uncorroboratedSteps` of its count
+ *   — what such a day may claim — and loses the rest.
  */
-function cutForMotion(
+function cutDay(
   ev: DeviceDayEvidence,
-  reading: MotionReading,
-  intervalMinutes: number,
+  parts: {
+    reading: MotionReading | null;
+    intervalMinutes: number;
+    /** ⚙ `maxStepsPerMinute` when the minutes were kept; null when they were not. */
+    maxStepsPerMinute: number | null;
+    unplaced: number;
+    /** Whether the phone's own count is what the day verifies (not a watch's). */
+    phoneAnswers: boolean;
+    /** ⚙ `uncorroboratedSteps` when the day has no evidence behind it. */
+    allowance: number | null;
+  },
   candidate: number,
   phoneClean: number,
-): MotionCut {
-  const badCount = reading.shake + reading.still;
-  if (badCount === 0 || reading.stepWindows === 0) return NO_CUT;
+): DayCut {
   const minuteSteps = ev.minuteSteps ?? [];
-  if (reading.bad && reading.bad.length > 0 && minuteSteps.length > 0) {
-    const half = (Math.max(1, intervalMinutes) * 60_000) / 2;
-    const spans = reading.bad.map(([at, duration]) => [at - half, at + Math.max(0, duration) + half] as const);
-    const cut = minuteSteps.filter(([minute]) => {
-      const from = minute * 60_000;
-      return spans.some(([start, end]) => from < end && from + 60_000 > start);
-    });
-    const phoneSteps = Math.min(phoneClean, cut.reduce((sum, [, timed, untimed]) => sum + timed + untimed, 0));
-    return {
-      steps: Math.min(candidate, phoneSteps),
-      phoneSteps,
-      shake: reading.shake,
-      still: reading.still,
-      minutes: cut.map(([minute]) => minute),
-    };
+  const reading = parts.reading;
+  const cutAt = new Set<number>();
+  let steps = 0;
+  let phone = 0;
+  let impossible = 0;
+
+  if (parts.maxStepsPerMinute !== null) {
+    if (minuteSteps.length > 0) {
+      for (const [minute, timed] of minuteSteps) {
+        if (timed > parts.maxStepsPerMinute) {
+          cutAt.add(minute);
+          impossible += 1;
+        }
+      }
+    } else if (ev.minutes.peakMinuteSteps > parts.maxStepsPerMinute) {
+      impossible = 1;
+      steps += ev.minutes.peakMinuteSteps;
+      phone += ev.minutes.peakMinuteSteps;
+    }
   }
-  const share = badCount / reading.stepWindows;
+
+  const bad = reading ? reading.shake + reading.still : 0;
+  if (reading && bad > 0 && reading.stepWindows > 0) {
+    if (reading.bad && reading.bad.length > 0 && minuteSteps.length > 0) {
+      const half = (Math.max(1, parts.intervalMinutes) * 60_000) / 2;
+      const spans = reading.bad.map(([at, duration]) => [at - half, at + Math.max(0, duration) + half] as const);
+      for (const [minute] of minuteSteps) {
+        const from = minute * 60_000;
+        if (spans.some(([start, end]) => from < end && from + 60_000 > start)) cutAt.add(minute);
+      }
+    } else {
+      const share = bad / reading.stepWindows;
+      steps += Math.round(candidate * share);
+      phone += Math.round(phoneClean * share);
+    }
+  }
+
+  const placed = minuteSteps
+    .filter(([minute]) => cutAt.has(minute))
+    .reduce((sum, [, timed, untimed]) => sum + timed + untimed, 0);
+  steps += placed;
+  phone += placed;
+
+  if (parts.unplaced > 0) {
+    phone += parts.unplaced;
+    if (parts.phoneAnswers) steps += parts.unplaced;
+  }
+
+  let uncorroborated = 0;
+  if (parts.allowance !== null) {
+    uncorroborated = Math.max(0, candidate - parts.allowance);
+    steps = Math.max(steps, uncorroborated);
+    phone = Math.max(phone, phoneClean - parts.allowance);
+  }
+
   return {
-    steps: Math.round(candidate * share),
-    phoneSteps: Math.round(phoneClean * share),
-    shake: reading.shake,
-    still: reading.still,
-    minutes: [],
+    steps: Math.min(candidate, Math.max(0, steps)),
+    phoneSteps: Math.min(phoneClean, Math.max(0, phone)),
+    shake: reading?.shake ?? 0,
+    still: reading?.still ?? 0,
+    impossible,
+    unplaced: parts.unplaced,
+    uncorroborated,
+    minutes: [...cutAt].sort((a, b) => a - b),
   };
 }
 
@@ -229,10 +301,10 @@ export interface DeviceScore {
   flags: DayFlag[];
   hard: string[];
   verified: boolean;
-  /** `candidate` less what the motion samples cost (`motionCut`), when verified; 0 when not. */
+  /** `candidate` less what the day's problems cost (`cut`), when verified; 0 when not. */
   verifiedSteps: number;
-  /** The minutes around motion samples that did not look like walking, left out (D-139). */
-  motionCut: MotionCut;
+  /** What the day's problems cost it, and why (D-139, D-145). */
+  cut: DayCut;
 }
 
 type ActivityConfig = AppConfig['activity'];
@@ -449,9 +521,9 @@ export function scoreDevice(
   if (deviceSteps > 0) {
     const suspectShare = ev.suspectSteps / deviceSteps;
     l2 = Math.round(100 * (1 - Math.min(1, suspectShare)));
-    if (suspectShare >= t.suspectShareHard) {
-      flag('L2', 'suspect_motion', 'hard', { suspectSteps: ev.suspectSteps, share: round2(suspectShare), strong: ev.checks.strong });
-    } else if (ev.suspectSteps > 0) {
+    // The steps the phone's own checks flagged are already off `phoneClean`:
+    // they cost themselves, however many, and the rest stands (D-145).
+    if (ev.suspectSteps > 0) {
       flag('L2', 'suspect_motion', 'soft', { suspectSteps: ev.suspectSteps, share: round2(suspectShare), strong: ev.checks.strong });
     }
     if (ev.minutes.status === 'enabled') {
@@ -462,28 +534,32 @@ export function scoreDevice(
       }
     }
   }
-  // A6, as the server can check it: one minute nobody could have walked.
-  // The phone sends what it counted and the minutes it counted them in, so
-  // an impossible cadence is arithmetic, not a judgement call — which is why
-  // this is hard from the first day rather than waiting on shadow data.
-  if (ev.minutes.status === 'enabled' && ev.minutes.peakMinuteSteps > t.maxStepsPerMinute) {
-    l2 = 0;
-    flag('L2', 'cadence_impossible', 'hard', { peakMinuteSteps: ev.minutes.peakMinuteSteps, max: t.maxStepsPerMinute });
+  // A6, as the server can check it: a minute nobody could have walked. The
+  // phone sends what it counted and the minutes it counted them in, so an
+  // impossible cadence is arithmetic, not a judgement call — and it costs
+  // exactly those minutes (D-145; it used to refuse the day).
+  const cadenceChecked = ev.minutes.status === 'enabled';
+  if (cadenceChecked && ev.minutes.peakMinuteSteps > t.maxStepsPerMinute) {
+    l2 = Math.min(l2, 40);
+    flag('L2', 'cadence_impossible', 'soft', { peakMinuteSteps: ev.minutes.peakMinuteSteps, max: t.maxStepsPerMinute });
   }
   // The simplest tamper there is: leave the minutes alone and raise the
   // total. Steps the counter handed over in a backlog, and steps its own
   // checks flagged, are already off `phoneClean`, so what is left here is a
-  // count with no minute of the day behind it.
+  // count with no minute of the day behind it. Past ⚙ `unaccountedShareHard`
+  // those steps are left out — they have no minute to be judged by — and
+  // what the minutes hold verifies (D-145; it used to refuse the day).
+  let unplacedCut = 0;
   if (ev.minutes.status === 'enabled' && phoneClean > 0) {
     const placed = ev.minutes.timedSteps + ev.minutes.untimedSteps;
     const unaccounted = Math.max(0, phoneClean - placed);
     const share = unaccounted / phoneClean;
     const hardAt = t.unaccountedShareHard;
     if (share > t.unaccountedShare) {
-      const hard = hardAt !== null && share > hardAt;
-      l2 = hard ? 0 : Math.min(l2, 30);
-      flag('L2', 'steps_unaccounted', hard ? 'hard' : 'soft', {
-        phoneClean, placed, unaccounted, share: round2(share),
+      if (hardAt !== null && share > hardAt) unplacedCut = unaccounted;
+      l2 = Math.min(l2, 30);
+      flag('L2', 'steps_unaccounted', 'soft', {
+        phoneClean, placed, unaccounted, share: round2(share), ...(unplacedCut > 0 ? { cut: unplacedCut } : {}),
       });
     }
   }
@@ -523,7 +599,7 @@ export function scoreDevice(
 
   // ─── L4 · motion signature ──────────────────────────────────────────────
   let l4: number | null = null;
-  let motionCut: MotionCut = NO_CUT;
+  let motion: MotionReading | null = null;
   const motionAsked = config.activity.tracker.motionSampling.enabled;
   if (ev.motion.status === 'unsupported' && input.key?.provider === 'app_attest' && input.key.attested) {
     // iOS has no background accelerometer, so an iPhone never has windows to
@@ -543,28 +619,29 @@ export function scoreDevice(
     }
   } else {
     // D-139, the way Sweatcoin does it: a sample that does not look like
-    // walking costs the minutes it stood for, not the day. A shaken one also
-    // sends the day to a person; only strong evidence refuses the whole day.
-    const motion = readMotion(ev.motion, t);
-    if (motion.stepWindows > 0) {
-      const nonWalk = motion.shake + motion.still;
-      l4 = Math.round(100 * (1 - nonWalk / motion.stepWindows));
-      motionCut = cutForMotion(ev, motion, config.activity.tracker.motionSampling.intervalMinutes, candidate, phoneClean);
-      const shakeShare = motion.shake / motion.stepWindows;
+    // walking costs the minutes it stood for, never the day (D-145) — not on
+    // a day mostly shaken, not on a third day of the week with a shaken
+    // sample in it. A run for a bus reads as a shake (3 Hz and more) and an
+    // auto ride's jolts can too; what they cost is their own minutes.
+    const read = readMotion(ev.motion, t);
+    if (read.stepWindows > 0) {
+      motion = read;
+      const nonWalk = read.shake + read.still;
+      l4 = Math.round(100 * (1 - nonWalk / read.stepWindows));
+      const shakeShare = read.shake / read.stepWindows;
       // Today, and the earlier of the last seven days a reviewer did not clear.
-      const shakenDays = motion.shake > 0 ? 1 + history.slice(0, 6).filter(day => day.shaken).length : 0;
-      if (motion.stepWindows >= t.motion.hardMinWindows && shakeShare >= t.motion.shakeHardShare) {
-        flag('L4', 'motion_shaken', 'hard', { share: round2(shakeShare), windows: motion.stepWindows, shake: motion.shake });
-      } else if (motion.shake > 0 && shakenDays >= t.motion.shakeRepeatDays) {
-        flag('L4', 'shake_repeated', 'hard', { days: shakenDays, shake: motion.shake, windows: motion.stepWindows });
-      } else if (motion.shake > 0) {
-        // A27: the shaken minutes are already out; a person says whether the rest stands.
-        flag('L4', 'shake_windows', 'soft', { shake: motion.shake, windows: motion.stepWindows });
+      const shakenDays = read.shake > 0 ? 1 + history.slice(0, 6).filter(day => day.shaken).length : 0;
+      if (read.shake > 0) {
+        // On the record: the shaken minutes are out, and this day was shaken
+        // (what ⚙ `shakeRepeatDays` counts).
+        flag('L4', 'shake_windows', 'info', { shake: read.shake, windows: read.stepWindows });
       }
-      if (motionCut.steps > 0) {
-        flag('L4', 'motion_cut', 'info', {
-          steps: motionCut.steps, shake: motionCut.shake, still: motionCut.still, minutes: motionCut.minutes.length, windows: motion.stepWindows,
-        });
+      if (read.stepWindows >= t.motion.hardMinWindows && shakeShare >= t.motion.shakeHardShare) {
+        // A27: shaken through most of the day — a person says whether the rest stands.
+        flag('L4', 'motion_shaken', 'soft', { share: round2(shakeShare), windows: read.stepWindows, shake: read.shake });
+      }
+      if (read.shake > 0 && shakenDays >= t.motion.shakeRepeatDays) {
+        flag('L4', 'shake_repeated', 'info', { days: shakenDays, shake: read.shake, windows: read.stepWindows });
       }
     }
   }
@@ -606,14 +683,45 @@ export function scoreDevice(
   // ─── Nothing behind the count ───────────────────────────────────────────
   // A day with no minutes, no motion windows and no allowed Health Connect
   // app behind it is a number and nothing else. Small days still stand — a
-  // phone that could not sample a short walk is ordinary — but a day that
-  // claims a marathon with no evidence at all is not verified (A25).
+  // phone that could not sample a short walk is ordinary — and a day that
+  // claims more keeps what a small one may (A25); the rest has nothing to
+  // stand on (D-145; it used to refuse the day).
   const dayClaim = Math.max(deviceSteps, candidate);
   const corroborated = ev.minutes.status === 'enabled' || ev.motion.status === 'enabled' || external.length > 0;
-  if (!corroborated && dayClaim > t.uncorroboratedSteps) {
-    l2 = 0;
-    flag('L2', 'no_corroboration', 'hard', {
-      steps: dayClaim, minutes: ev.minutes.status, motion: ev.motion.status, sources: ev.sources.length,
+  const uncorroborated = !corroborated && dayClaim > t.uncorroboratedSteps;
+  if (uncorroborated) {
+    l2 = Math.min(l2, 40);
+    flag('L2', 'no_corroboration', 'soft', {
+      steps: dayClaim, kept: t.uncorroboratedSteps, minutes: ev.minutes.status, motion: ev.motion.status, sources: ev.sources.length,
+    });
+  }
+
+  // ─── What the day's problems cost it (D-145) ────────────────────────────
+  const cut = cutDay(
+    ev,
+    {
+      reading: motion,
+      intervalMinutes: config.activity.tracker.motionSampling.intervalMinutes,
+      maxStepsPerMinute: cadenceChecked ? t.maxStepsPerMinute : null,
+      unplaced: unplacedCut,
+      phoneAnswers: !externalWins,
+      allowance: uncorroborated ? t.uncorroboratedSteps : null,
+    },
+    candidate,
+    phoneClean,
+  );
+  if (cut.steps > 0 || cut.phoneSteps > 0) {
+    // One line for everything left out (it was `motion_cut` before D-145,
+    // when only motion samples could cost minutes).
+    flag('L2', 'steps_cut', 'info', {
+      steps: cut.steps,
+      shake: cut.shake,
+      still: cut.still,
+      impossible: cut.impossible,
+      unplaced: cut.unplaced,
+      uncorroborated: cut.uncorroborated,
+      minutes: cut.minutes.length,
+      windows: motion?.stepWindows ?? 0,
     });
   }
 
@@ -644,8 +752,8 @@ export function scoreDevice(
     flags,
     hard,
     verified,
-    verifiedSteps: verified ? Math.max(0, candidate - motionCut.steps) : 0,
-    motionCut,
+    verifiedSteps: verified ? Math.max(0, candidate - cut.steps) : 0,
+    cut,
   };
 }
 
@@ -705,10 +813,10 @@ export function unionPhones(inputs: DeviceInput[], scored: DeviceScore[], active
     unplaced = Math.max(unplaced, countedOf(input.evidence) - placed);
     if (!score?.verified) continue;
     // A verified phone's clean count — less what it recovered and flagged,
-    // and less the minutes its motion samples cost (D-139) — spread over the
-    // timed minutes it keeps, so it never adds more than it verified.
-    const cutAt = new Set(score.motionCut.minutes);
-    const cleanLeft = Math.max(0, score.phoneClean - score.motionCut.phoneSteps);
+    // and less what its problems cost (D-139, D-145) — spread over the timed
+    // minutes it keeps, so it never adds more than it verified.
+    const cutAt = new Set(score.cut.minutes);
+    const cleanLeft = Math.max(0, score.phoneClean - score.cut.phoneSteps);
     const kept = minutes.filter(([at]) => !cutAt.has(at));
     const keptTimed = kept.reduce((sum, [, timedSteps]) => sum + timedSteps, 0);
     const scale = keptTimed > cleanLeft ? cleanLeft / keptTimed : 1;

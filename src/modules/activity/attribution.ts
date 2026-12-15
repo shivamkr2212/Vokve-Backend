@@ -23,6 +23,22 @@ import type { DeviceProof } from './rollup.service.js';
 export const PHONE_SOURCE_KEY = 'phone';
 export const PHONE_SOURCE_NAME = 'Phone step counter';
 
+/** `breakdown.devices[].cut`: what a phone's day lost to its problems (D-145). */
+export interface StoredCut {
+  steps: number;
+  /** Motion samples whose minutes were left out (A16). */
+  shake: number;
+  still: number;
+  /** Minutes above ⚙ `maxStepsPerMinute` (A24). */
+  impossible: number;
+  /** Steps no minute held, past ⚙ `unaccountedShareHard` (A24). */
+  unplaced: number;
+  /** Steps past ⚙ `uncorroboratedSteps` on a day with no evidence (A25). */
+  uncorroborated: number;
+  /** How many minutes were left out. */
+  minutes: number;
+}
+
 /** One device's part of `activity_daily.breakdown`, as `rollup.service.ts` writes it. */
 export interface StoredDevice {
   deviceId: string;
@@ -42,7 +58,9 @@ export interface StoredDevice {
   shown?: { steps: number; packageName: string | null };
   verified: boolean;
   verifiedSteps: number;
-  /** What the motion samples cost the day (D-139); absent on days scored before it. */
+  /** What the day's problems cost it, and why (D-145); absent on days scored before it. */
+  cut?: StoredCut;
+  /** The same, from D-139 until D-145, when only motion samples could cost minutes. */
   motionCut?: { steps: number; shake: number; still: number; minutes: number };
   displaySteps: number;
   plausibility: number;

@@ -34,6 +34,9 @@ export const RETIRED_DEFAULTS: Record<string, readonly unknown[]> = {
   // reads it any more — a bad motion sample costs its own minutes now — so
   // the seeded copy is only clutter in the document.
   'activity.thresholds.motion.nonWalkHardShare': [0.4],
+  // The tracker-flagged share that refused a whole day (A24 before D-145).
+  // Those steps are already left out of what verifies, so nothing reads it.
+  'activity.thresholds.suspectShareHard': [0.5],
 };
 
 /** A domain no current default uses: a stored value still naming it is worth a line in the report. */

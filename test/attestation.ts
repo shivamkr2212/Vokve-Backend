@@ -216,6 +216,8 @@ export interface DayShape {
   /** The local hour the walk starts at; 9 when absent. */
   walkStartHour?: number;
   perMinute?: number;
+  /** Each minute's steps, from the walk's start, instead of `walkingMinutes` × `perMinute`. */
+  minuteSteps?: number[];
   windows?: { hz: number; variance: number; steps: number }[];
   sources?: Record<string, unknown>[];
   records?: Record<string, unknown>[];
@@ -235,8 +237,9 @@ export function snapshotPayload(shape: DayShape): Record<string, unknown> {
   // What the phone counted as steps; the gate's share is in the raw total and
   // nowhere else, exactly as the tracker sends it.
   const counted = shape.deviceSteps - (shape.gatedSteps ?? 0);
-  const minutes = Array.from({ length: shape.walkingMinutes ?? Math.round(counted / perMinute) }, (_, i) => ({
-    minuteStart: start + i * 60_000, steps: perMinute, untimedSteps: 0, chargingSteps: 0, stillSteps: 0, vehicleSteps: 0,
+  const perMinuteSteps = shape.minuteSteps ?? Array.from({ length: shape.walkingMinutes ?? Math.round(counted / perMinute) }, () => perMinute);
+  const minutes = perMinuteSteps.map((steps, i) => ({
+    minuteStart: start + i * 60_000, steps, untimedSteps: 0, chargingSteps: 0, stillSteps: 0, vehicleSteps: 0,
   }));
   const windows = (shape.windows ?? [{ hz: 1.9, variance: 4, steps: 180 }, { hz: 1.8, variance: 3.5, steps: 170 }]).map((w, i) => ({
     startedAt: start + i * 300_000, durationMs: 10_000, sampleCount: 500, dominantFrequencyHz: w.hz, variance: w.variance,

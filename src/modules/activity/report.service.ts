@@ -179,7 +179,12 @@ const FLAG_MESSAGES: Record<string, string> = {
   manual_entries: 'Some steps were typed in by hand; they were left out.',
   unverified_source: 'An app the server does not trust counted more than the phone.',
   pedometer_mismatch: "Another app's count is far from what the phone itself saw.",
-  suspect_motion: "The phone's own checks flagged some of the steps.",
+  suspect_motion: "The phone's own checks flagged some of the steps; only those were left out.",
+  cadence_impossible: 'Some minutes had more steps than anyone can walk in a minute; only those minutes were left out.',
+  steps_unaccounted: 'Many of the steps were not in any minute of the day.',
+  daily_volume_impossible: 'More steps than anyone can walk in a day.',
+  no_corroboration: 'The phone sent no minute-by-minute record or motion with the day, so only part of it counts.',
+  motion_absent: 'Motion sampling was missing from the day.',
   untimed_steps: 'Many steps arrived in one lump rather than minute by minute.',
   daily_volume: 'More steps than a person usually walks in a day.',
   checks_disabled: "The phone's step checks were turned off.",
@@ -192,10 +197,12 @@ const FLAG_MESSAGES: Record<string, string> = {
   motion_unsupported: 'iPhones have no motion sampling; the day is judged without it.',
   // Retired by D-139; kept so a day scored before it still reads.
   motion_non_walk: 'Most of the motion looked like shaking or standing still, not walking.',
-  shake_windows: 'Some of the motion looked like the phone being shaken, so a person will check the day before its coins are paid.',
-  motion_shaken: 'Most of the motion looked like the phone being shaken, not walked.',
-  shake_repeated: 'The phone looked shaken on several days this week.',
+  shake_windows: 'A few moments looked like the phone being shaken; only those minutes were left out.',
+  motion_shaken: 'Most of the motion looked like the phone being shaken, so a person will check the day before its coins are paid.',
+  shake_repeated: 'The phone looked shaken on several days this week; only those moments were left out.',
+  // From D-139 until D-145, when only motion samples could cost minutes.
   motion_cut: 'Steps from moments when the motion did not look like walking were left out.',
+  steps_cut: 'Steps from moments that could not be verified were left out; the rest of the day counts.',
   night_steps: 'A lot of the steps were taken between 1 and 5 in the morning.',
   new_install_volume: 'A very high count within a day of installing.',
   round_totals: 'Several days ended on exactly round numbers.',
@@ -345,14 +352,23 @@ function explain(
   } else if (best.sources.length === 0) {
     lines.push(best.sourcesStatus === 'read' ? 'No other app recorded steps today.' : SOURCES_STATUS_NOTES[best.sourcesStatus] ?? 'Health Connect was not read.');
   }
-  // D-139: the minutes around a motion sample that did not look like walking
-  // are left out, and the rest of the day stands.
-  const cut = best.motionCut;
+  // D-139, D-145: what the day's problems cost it is left out, and the rest
+  // of the day stands.
+  const cut = best.cut ?? (best.motionCut ? { ...best.motionCut, impossible: 0, unplaced: 0, uncorroborated: 0 } : undefined);
   if (day.verified && cut && cut.steps > 0) {
-    const why = cut.shake > 0 && cut.still > 0
-      ? 'the phone looked shaken, or was counting while it lay still'
-      : cut.shake > 0 ? 'the phone looked shaken' : 'the phone was counting while it lay still';
-    lines.push(`${plural(cut.steps, 'step', 'steps')} from moments when ${why} ${cut.steps === 1 ? 'is' : 'are'} left out.`);
+    const reasons: string[] = [];
+    if (cut.shake > 0 || cut.still > 0) {
+      const why = cut.shake > 0 && cut.still > 0
+        ? 'the phone looked shaken, or was counting while it lay still'
+        : cut.shake > 0 ? 'the phone looked shaken' : 'the phone was counting while it lay still';
+      reasons.push(`from moments when ${why}`);
+    }
+    if (cut.impossible > 0) reasons.push(`from ${plural(cut.impossible, 'minute', 'minutes')} with more steps than anyone walks in a minute`);
+    if (cut.unplaced > 0) reasons.push('that no minute of the day holds');
+    if (cut.uncorroborated > 0) {
+      reasons.push(`past the ${fmt(best.candidate - cut.uncorroborated)} a day with no minute-by-minute record or motion can claim`);
+    }
+    lines.push(`${plural(cut.steps, 'step', 'steps')} ${reasons.join(', and ')} ${cut.steps === 1 ? 'is' : 'are'} left out.`);
   }
   lines.push(
     day.verified

@@ -889,8 +889,6 @@ export const CONFIG_DEFAULTS = {
       maxDailySteps: 45_000,
       /** Share of a day's steps the phone could not place in a minute before it reads as low confidence. */
       untimedShare: 0.5,
-      /** Share of a day's steps the tracker's own checks flagged before the day is rejected. */
-      suspectShareHard: 0.5,
       /** A15: external ÷ phone outside min–max flags; above `hard` the external count is not trusted. */
       pedometerRatio: { min: 0.7, max: 1.3, hard: 2.0 },
       /**
@@ -905,14 +903,16 @@ export const CONFIG_DEFAULTS = {
        * - `minWindowSteps`: a sample with fewer steps in it says nothing
        *   about how the phone moved (it was picked up, or a walk ended), so
        *   it is not read at all.
-       * - A shaken or still sample costs **the minutes around it**, not the
-       *   day (Sweatcoin's way): the steps of the sampling interval it stood
-       *   for are left out and the rest verifies. A shaken one also sends
-       *   the day to a person (A27) before its coins are paid.
-       * - The whole day is refused only on strong evidence: at least
-       *   `shakeHardShare` of at least `hardMinWindows` samples shaken, or
-       *   shaken samples on `shakeRepeatDays` of the last 7 days that no
-       *   reviewer dismissed.
+       * - A shaken or still sample costs **the minutes around it**, never
+       *   the day (Sweatcoin's way, D-145): the steps of the sampling
+       *   interval it stood for are left out and the rest verifies.
+       * - At least `shakeHardShare` of at least `hardMinWindows` samples
+       *   shaken sends the day to a person (A27) before its coins are paid
+       *   (out of shadow mode); the shaken minutes are already out.
+       * - Shaken samples on `shakeRepeatDays` of the last 7 days that no
+       *   reviewer dismissed are put on the member's record, and cost
+       *   nothing more. (Until D-145 both of these refused the whole day —
+       *   three days with one sample each, a run for a bus, did that.)
        *
        * `absentScore` is what the layer is worth when the server asked for
        * motion sampling and the snapshot carries none: without it, switching
@@ -947,7 +947,7 @@ export const CONFIG_DEFAULTS = {
        * human produces. Elite running cadence is about 3.5 steps a second
        * (210 a minute) and nobody holds it for a whole minute, so 240 is
        * past anything a body does and only a fabricated count reaches it.
-       * A minute above this rejects the day outright.
+       * A minute above this is left out; the rest of the day stands (D-145).
        */
       maxStepsPerMinute: 240,
       /**
@@ -967,18 +967,19 @@ export const CONFIG_DEFAULTS = {
        */
       unaccountedShare: 0.25,
       /**
-       * The same share, past which the day is refused rather than doubted.
-       * Null until the shadow period says what honest phones really send
-       * (A12, D-05) — a hard reject here costs a member their streak, so it
-       * is turned on from data, not from first principles.
+       * The same share, past which the steps no minute holds are left out
+       * rather than doubted, and what the minutes hold verifies (D-145; it
+       * refused the whole day before). Null until the shadow period says
+       * what honest phones really send (A12, D-05) — it is turned on from
+       * data, not from first principles.
        */
       unaccountedShareHard: null as number | null,
       /**
        * A day with **no** evidence behind its count — no minutes, no motion
-       * windows and no allowed Health Connect source — is not verified above
-       * this many steps. Below it the day stands: a phone that could not
-       * sample a short walk is ordinary, while one that claims a marathon
-       * with nothing to show for it is not.
+       * windows and no allowed Health Connect source — verifies this many
+       * steps and no more (D-145; the whole day was refused before). A phone
+       * that could not sample a short walk is ordinary, while one that
+       * claims a marathon with nothing to show for it is not.
        */
       uncorroboratedSteps: 2_000,
     },

@@ -44,8 +44,9 @@ async function voidReason(hold: { userId: string; source: string; referenceType:
 
 /**
  * Whether a step hold's day waits for a person (A27, D-139): its phone looked
- * shaken for part of the day, and nobody has said yet whether the rest of it
- * stands. Dismissing the flag lets the hold go on the next run; confirming it
+ * shaken through most of the day (`motion_shaken` — a sample or two shaken
+ * waits for nobody since D-145), and nobody has said yet whether the rest of
+ * it stands. Dismissing the flag lets the hold go on the next run; confirming it
  * voids the hold (`confirmFlag`).
  */
 async function awaitsReview(hold: { userId: string; source: string; referenceType: string; referenceId: string }): Promise<boolean> {
