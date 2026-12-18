@@ -22,7 +22,8 @@ export class ApiError extends Error {
 export const Errors = {
   validation: (details: Record<string, unknown>) =>
     new ApiError(422, 'VALIDATION_FAILED', 'Check the highlighted fields.', details),
-  unauthorized: () => new ApiError(401, 'UNAUTHORIZED', 'Please sign in again.'),
+  unauthorized: (details: Record<string, unknown> | null = null) =>
+    new ApiError(401, 'UNAUTHORIZED', 'Please sign in again.', details),
   forbidden: (code = 'FORBIDDEN', message = 'You cannot do that.') => new ApiError(403, code, message),
   notFound: (what = 'That') => new ApiError(404, 'NOT_FOUND', `${what} could not be found.`),
   conflict: (code: string, message: string, details?: Record<string, unknown>) =>

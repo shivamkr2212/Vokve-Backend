@@ -14,7 +14,7 @@ import { clearPushToken, startCounting, stopCounting } from '../devices/service.
 import { CoinBalanceModel } from '../economy/models.js';
 import { AuditLogModel } from '../platform/models.js';
 import { NotificationPreferencesModel, RefreshTokenModel, UserModel, UserSettingsModel, type SessionEndReason, type UserDoc } from './models.js';
-import { reasonForRevoked, recordRefusedRefresh, recordSessionEnd } from './sessionEnds.service.js';
+import { countingAfter, reasonForRevoked, recordRefusedRefresh, recordSessionEnd } from './sessionEnds.service.js';
 import { consumeChallenge, createChallenge, findLiveChallenge, isChannelDeliverable, isChannelUsable } from './otp.service.js';
 import { phoneProvenElsewhere, releaseUnprovenPhone } from './phoneClaims.js';
 import { claimUnprovenAccount } from './claim.service.js';
@@ -803,7 +803,7 @@ export async function refreshSession(refreshToken: string, meta: Meta) {
   // says why in the sign-out log (D-146) before it is thrown.
   const refuse = async (reason: SessionEndReason | null, detail?: string): Promise<never> => {
     await recordRefusedRefresh(hash, row, reason, meta, detail);
-    throw Errors.unauthorized();
+    throw Errors.unauthorized(countingAfter(reason));
   };
   if (!row) return refuse(null);
   if (row.expiresAt < new Date()) return refuse('expired', `Not opened for over ${env.REFRESH_TOKEN_TTL_DAYS} days`);

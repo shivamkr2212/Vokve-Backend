@@ -5,7 +5,7 @@ import { newId } from '../../lib/ids.js';
 import { compareVersions } from '../../middleware/version.js';
 import { AuditLogModel } from '../platform/models.js';
 import { RefreshTokenModel } from '../identity/models.js';
-import { recordAbandonedInstalls, recordSessionEnd } from '../identity/sessionEnds.service.js';
+import { countingAfter, recordAbandonedInstalls, recordSessionEnd } from '../identity/sessionEnds.service.js';
 import { DeviceModel } from './models.js';
 import { getKV } from '../../db/redis.js';
 import { heartbeatKey } from '../../middleware/device.js';
@@ -54,7 +54,7 @@ export async function registerDevice(userId: string, body: RegisterDeviceBody, r
         platform: body.platform, appVersion: body.profile.app.version,
         key: `removed:${removed._id}:${sessionIssuedAt.getTime()}`,
       });
-      throw Errors.unauthorized();
+      throw Errors.unauthorized(countingAfter('device_removed'));
     }
   }
 

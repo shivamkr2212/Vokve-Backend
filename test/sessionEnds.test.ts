@@ -1,6 +1,7 @@
 import request from 'supertest';
 import { describe, expect, it } from 'vitest';
 import { hashToken } from '../src/lib/tokens.js';
+import { DeviceModel } from '../src/modules/devices/models.js';
 import { RefreshTokenModel, SessionEndModel } from '../src/modules/identity/models.js';
 import { app, authed, baseHeaders, signUpAndRegister, type Session } from './helpers.js';
 
@@ -128,6 +129,51 @@ describe('sign-out log (D-146)', () => {
     const [end] = await endsOf(s.userId);
     expect(end).toMatchObject({ reason: 'device_mismatch', deviceId: s.deviceId });
     expect(end.detail).toContain('no device id');
+  });
+
+  describe('what a refusal says about counting (D-147)', () => {
+    const openPeriods = async (deviceId: string) =>
+      (await DeviceModel.findById(deviceId, { counting: 1 }).lean())?.counting?.filter(period => !period.to).length;
+
+    it('nothing, when the session was only lost — the phone\'s counting is still open', async () => {
+      const ran = await signUpAndRegister();
+      await RefreshTokenModel.updateOne({ tokenHash: hashToken(ran.refreshToken) }, { $set: { expiresAt: new Date(Date.now() - 1000) } });
+      const expired = await refresh(ran);
+      expect(expired.status).toBe(401);
+      expect(expired.body.error.details).toBeNull();
+      expect(await openPeriods(ran.deviceId)).toBe(1);
+
+      const a = await signUpAndRegister();
+      const b = await anotherPhone(a);
+      await request(app).put('/v1/me/password').set(authed(a)).send({ currentPassword: PASSWORD, newPassword: 'newpass123' });
+      expect((await refresh(b)).body.error.details).toBeNull();
+      expect(await openPeriods(b.deviceId)).toBe(1);
+    });
+
+    it('that it stopped, when the member ended it — and it did', async () => {
+      const a = await signUpAndRegister();
+      const b = await anotherPhone(a);
+      await request(app).post('/v1/me/sessions/revoke-others').set(authed(a));
+      expect((await refresh(b)).body.error.details).toEqual({ countingStopped: true });
+      expect(await openPeriods(b.deviceId)).toBe(0);
+
+      const c = await signUpAndRegister();
+      const d = await anotherPhone(c);
+      await request(app).delete(`/v1/me/devices/${d.deviceId}`).set(authed(c));
+      expect((await refresh(d)).body.error.details).toEqual({ countingStopped: true });
+      expect(await openPeriods(d.deviceId)).toBe(0);
+    });
+
+    it('signing back in after a lost session carries on with the same period', async () => {
+      const s = await signUpAndRegister();
+      await RefreshTokenModel.updateOne({ tokenHash: hashToken(s.refreshToken) }, { $set: { expiresAt: new Date(Date.now() - 1000) } });
+      await refresh(s);
+      const before = (await DeviceModel.findById(s.deviceId, { counting: 1 }).lean())?.counting;
+      const back = await request(app).post('/v1/auth/sign-in').set({ ...baseHeaders, 'x-vokve-device-id': s.deviceId })
+        .send({ email: s.email, password: PASSWORD });
+      expect(back.status).toBe(200);
+      expect((await DeviceModel.findById(s.deviceId, { counting: 1 }).lean())?.counting).toEqual(before);
+    });
   });
 
   it('infers a cleared or reinstalled app from a fresh install of the same phone', async () => {

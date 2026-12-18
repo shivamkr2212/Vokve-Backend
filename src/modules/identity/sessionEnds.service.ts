@@ -83,6 +83,27 @@ export function reasonForRevoked(reason: RevokedReason | null | undefined): Sess
   return reason;
 }
 
+/** The endings somebody chose: this phone's counting period closed with them (D-56), or the account is gone. */
+const COUNTING_STOPPED_BY: ReadonlySet<SessionEndReason> = new Set([
+  'signed_out',
+  'signed_out_elsewhere',
+  'device_removed',
+  'account_claimed',
+  'account_deleted',
+  'apple_revoked',
+]);
+
+/**
+ * What a refusal tells the phone about its counting (D-147). An app whose
+ * session merely ran out keeps counting for the member until they sign in
+ * again, and those steps are theirs — the period here is still open. When it
+ * was ended on purpose nothing counted since would be, so the phone is told
+ * to stop. Null otherwise: why a session was refused is not said.
+ */
+export function countingAfter(reason: SessionEndReason | null): { countingStopped: true } | null {
+  return reason && COUNTING_STOPPED_BY.has(reason) ? { countingStopped: true } : null;
+}
+
 /**
  * A refresh the server refused, recorded as the moment that phone was
  * signed out.
