@@ -4,7 +4,7 @@ import { requireAuth } from '../../middleware/auth.js';
 import { validate } from '../../middleware/validate.js';
 import {
   appleBody, createFromLinkToken, facebookBody, signInWithApple, signInWithFacebook, otpRequestBody, refreshBody, refreshSession, requestContactChange, requestOtp, requestStepUp, resendOtp, resendOtpBody, resetPassword,
-  resetPasswordBody, sendEmailOtp, sendPhoneOtp, signIn, signInBody, signInWithGoogle, signOut, signUp, signUpBody,
+  resetPasswordBody, sendEmailOtp, sendPhoneOtp, signIn, signInBody, signInWithGoogle, signOut, signOutBody, signUp, signUpBody,
   verifyOtp, verifyOtpBody,
 } from './auth.service.js';
 import { z } from 'zod';
@@ -17,6 +17,9 @@ const meta = (req: Parameters<Parameters<typeof authRouter.post>[1]>[0]) => ({
   // Kept on the sign-in period, so "when did they sign in" comes with "on
   // which build" (RULES P16).
   appVersion: req.ctx.appVersion,
+  // Which build and update a refused refresh came from (D-146).
+  platform: req.ctx.platform,
+  otaUpdate: req.ctx.otaUpdate,
 });
 
 // SMS costs money and is an abuse target: tightest limits in the API (RULES Z3).
@@ -141,8 +144,10 @@ authRouter.post('/auth/refresh', validate('body', refreshBody), async (req, res)
   res.json(await refreshSession(req.body.refreshToken, meta(req)));
 });
 
-authRouter.post('/auth/sign-out', requireAuth, async (req, res) => {
-  res.json(await signOut(req.ctx.userId!, req.ctx.deviceId));
+authRouter.post('/auth/sign-out', requireAuth, validate('body', signOutBody), async (req, res) => {
+  res.json(await signOut(req.ctx.userId!, req.ctx.deviceId, req.body ?? {}, {
+    platform: req.ctx.platform, appVersion: req.ctx.appVersion, otaUpdate: req.ctx.otaUpdate,
+  }));
 });
 
 authRouter.post('/auth/step-up', requireAuth, rateLimit({ name: 'step-up-user', max: 5, windowSeconds: 3600, by: 'user' }), async (req, res) => {

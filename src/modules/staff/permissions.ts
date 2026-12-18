@@ -315,6 +315,9 @@ export const ROUTE_PERMISSIONS: Record<string, RouteRule> = {
   'GET /admin/users': 'members.view',
   'GET /admin/users/:userId': 'members.view',
   'GET /admin/users/:userId/logins': 'members.view',
+  'GET /admin/users/:userId/sign-outs': 'members.view',
+  // Every member's sign-outs: it names members, so it is a member read.
+  'GET /admin/sign-outs': 'members.view',
   'GET /admin/users/:userId/activity': 'members.view',
   'GET /admin/users/:userId/activity/summary': 'members.view',
   // The trail across every member: it names members, so it is a member read.

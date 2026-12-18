@@ -83,7 +83,7 @@ export async function handleAppleNotification(event: AppleServerEvent): Promise<
 async function endAppleSessions(userId: string): Promise<number> {
   const rows = await RefreshTokenModel.find({ userId, method: 'apple', revokedAt: null }, { deviceId: 1 }).lean();
   if (rows.length === 0) return 0;
-  await RefreshTokenModel.updateMany({ userId, method: 'apple', revokedAt: null }, { $set: { revokedAt: new Date() } });
+  await RefreshTokenModel.updateMany({ userId, method: 'apple', revokedAt: null }, { $set: { revokedAt: new Date(), revokedReason: 'apple_revoked' } });
   const devices = [...new Set(rows.map(row => row.deviceId).filter((id): id is string => Boolean(id)))];
   for (const deviceId of devices) {
     await stopCounting(userId, { deviceId });

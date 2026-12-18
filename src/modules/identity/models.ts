@@ -100,6 +100,22 @@ userSchema.index({ 'deletion.purgeAt': 1 }, { sparse: true });
 export const UserModel = model('User', userSchema);
 export type UserDoc = InstanceType<typeof UserModel>;
 
+/** Why a refresh token was revoked (see `revokedReason`). */
+export const REVOKED_REASONS = [
+  'replaced',
+  'reuse',
+  'signed_out',
+  'password_changed',
+  'password_reset',
+  'signed_out_elsewhere',
+  'device_removed',
+  'account_claimed',
+  'account_deleted',
+  'apple_revoked',
+  'device_mismatch',
+] as const;
+export type RevokedReason = (typeof REVOKED_REASONS)[number];
+
 const refreshTokenSchema = new Schema(
   {
     userId: { type: String, required: true },
@@ -116,15 +132,19 @@ const refreshTokenSchema = new Schema(
     supersededAt: { type: Date, default: null },
     revokedAt: { type: Date, default: null },
     /**
-     * Why a row was taken out of use, where that changes what presenting it
+     * Why a row was taken out of use. Two of these change what presenting it
      * again means (RULES Z1). `replaced`: it was issued, never used, and
      * replaced because its predecessor came back — the answer carrying it
      * was lost — so whoever presents it later is a second holder of the
      * session. `reuse`: its session was ended because a token was presented
-     * twice. Null for every other revocation (sign-out, a removed device, a
-     * password change, …), which simply refuses.
+     * twice.
+     *
+     * Every other one simply refuses, and is kept so the phone that is
+     * turned away later can be told apart in the sign-out log (D-146): a
+     * password changed on another phone, the device removed from Account →
+     * Devices, and so on. Null on rows revoked before reasons were kept.
      */
-    revokedReason: { type: String, enum: ['replaced', 'reuse', null], default: null },
+    revokedReason: { type: String, enum: [...REVOKED_REASONS, null], default: null },
     /**
      * How the session began — `password`, `otp`, `google`, `apple`, `facebook` — carried
      * across every rotation, so Apple withdrawing consent can end exactly
@@ -146,6 +166,85 @@ refreshTokenSchema.index({ tokenHash: 1 }, { unique: true });
 refreshTokenSchema.index({ userId: 1, deviceId: 1 });
 refreshTokenSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 export const RefreshTokenModel = model('RefreshToken', refreshTokenSchema);
+
+/**
+ * Why a phone stopped being signed in (D-146).
+ *
+ * The server's own reasons are recorded at the moment the phone is turned
+ * away — the refresh it is refused, the sign-out it asked for — because that
+ * is when the member actually sees the sign-in screen. The app's reasons are
+ * the ones only the phone can see (its secure storage lost or could not read
+ * the saved sign-in); it keeps them on disk and sends them once it is signed
+ * in again. `app_data_cleared` is inferred by the server: a fresh install on
+ * the same phone signing in while the old install's session was never ended.
+ */
+export const SERVER_SESSION_END_REASONS = [
+  'signed_out',
+  'apple_disconnected',
+  'apple_revoked',
+  'password_changed',
+  'password_reset',
+  'signed_out_elsewhere',
+  'device_removed',
+  'account_claimed',
+  'account_deleted',
+  'token_reuse',
+  'device_mismatch',
+  'expired',
+  'session_not_found',
+  'revoked',
+  'too_many_devices',
+  'app_data_cleared',
+] as const;
+export const APP_SESSION_END_REASONS = [
+  'keychain_error',
+  'tokens_missing',
+  'tokens_unreadable',
+  'signed_out_offline',
+] as const;
+export const SESSION_END_REASONS = [...SERVER_SESSION_END_REASONS, ...APP_SESSION_END_REASONS] as const;
+export type SessionEndReason = (typeof SESSION_END_REASONS)[number];
+export type AppSessionEndReason = (typeof APP_SESSION_END_REASONS)[number];
+
+/** Six months: long enough to see a pattern across releases, short enough to stay small. */
+const SESSION_END_TTL_SECONDS = 180 * 24 * 60 * 60;
+
+const sessionEndSchema = new Schema(
+  {
+    _id: { type: String, required: true },
+    /** Null only when nothing could say whose it was. */
+    userId: { type: String, default: null },
+    deviceId: { type: String, default: null },
+    reason: { type: String, enum: SESSION_END_REASONS, required: true },
+    /** Who saw it: the server, or the phone reporting it afterwards. */
+    source: { type: String, enum: ['server', 'app'], required: true },
+    /** A line of context: where the button was, the storage error, the limit. */
+    detail: { type: String, default: null },
+    /** How the session began (`password`, `google`, …), where the server knew. */
+    method: { type: String, default: null },
+    /** When somebody last proved the session (its sign-in), where known. */
+    sessionSince: { type: Date, default: null },
+    /**
+     * When the server ended it, where that was earlier than the phone
+     * finding out — a password changed on Monday, the phone turned away on
+     * Wednesday.
+     */
+    endedAt: { type: Date, default: null },
+    platform: { type: String, default: null },
+    appVersion: { type: String, default: null },
+    otaUpdate: { type: String, default: null },
+    /** When the phone was signed out. */
+    at: { type: Date, required: true },
+    /** One row per event however often it is reported (a token, a report id). */
+    key: { type: String },
+  },
+  { collection: 'session_ends', timestamps: false },
+);
+sessionEndSchema.index({ at: 1 }, { expireAfterSeconds: SESSION_END_TTL_SECONDS });
+sessionEndSchema.index({ userId: 1, at: -1 });
+sessionEndSchema.index({ reason: 1, at: -1 });
+sessionEndSchema.index({ key: 1 }, { unique: true, partialFilterExpression: { key: { $type: 'string' } } });
+export const SessionEndModel = model('SessionEnd', sessionEndSchema);
 
 /**
  * One collection for every code the product sends (RULES O2): channel says

@@ -51,7 +51,7 @@ export async function claimUnprovenAccount(
   user.phoneVerifiedAt = null;
   user.emailVerifiedAt = now;
 
-  await RefreshTokenModel.updateMany({ userId: user._id, revokedAt: null }, { $set: { revokedAt: now } });
+  await RefreshTokenModel.updateMany({ userId: user._id, revokedAt: null }, { $set: { revokedAt: now, revokedReason: 'account_claimed' } });
   const devices = await DeviceModel.find({ userId: user._id, revokedAt: null }, { _id: 1 }).lean();
   if (devices.length > 0) {
     await DeviceModel.updateMany({ userId: user._id, revokedAt: null }, { $set: { revokedAt: now, 'push.token': null } });

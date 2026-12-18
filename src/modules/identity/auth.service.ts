@@ -13,7 +13,8 @@ import { authResponseSchema, genderSchema, type AuthResponse } from '../../contr
 import { clearPushToken, startCounting, stopCounting } from '../devices/service.js';
 import { CoinBalanceModel } from '../economy/models.js';
 import { AuditLogModel } from '../platform/models.js';
-import { NotificationPreferencesModel, RefreshTokenModel, UserModel, UserSettingsModel, type UserDoc } from './models.js';
+import { NotificationPreferencesModel, RefreshTokenModel, UserModel, UserSettingsModel, type SessionEndReason, type UserDoc } from './models.js';
+import { reasonForRevoked, recordRefusedRefresh, recordSessionEnd } from './sessionEnds.service.js';
 import { consumeChallenge, createChallenge, findLiveChallenge, isChannelDeliverable, isChannelUsable } from './otp.service.js';
 import { phoneProvenElsewhere, releaseUnprovenPhone } from './phoneClaims.js';
 import { claimUnprovenAccount } from './claim.service.js';
@@ -58,7 +59,7 @@ export const resetPasswordBody = z.object({ verificationId: z.string().min(1), c
 /** How a session began (RULES O17). In-session codes inherit the session's own. */
 export type SessionMethod = 'password' | 'otp' | 'google' | 'apple' | 'facebook';
 
-interface Meta { deviceId?: string; ip?: string; appVersion?: string; method?: SessionMethod }
+interface Meta { deviceId?: string; ip?: string; appVersion?: string; platform?: string; otaUpdate?: string; method?: SessionMethod }
 
 // ─── Sign-up → phone OTP → (account) → email OTP ───────────────────────────
 
@@ -701,7 +702,7 @@ export async function resetPassword(verificationId: string, code: string, passwo
   }
   user.passwordHash = await bcrypt.hash(password, 12);
   await user.save();
-  await RefreshTokenModel.updateMany({ userId: user._id, revokedAt: null }, { $set: { revokedAt: new Date() } });
+  await RefreshTokenModel.updateMany({ userId: user._id, revokedAt: null }, { $set: { revokedAt: new Date(), revokedReason: 'password_reset' } });
   return { ok: true };
 }
 
@@ -753,7 +754,11 @@ function inRefreshGrace(row: { supersededAt?: Date | null; updatedAt?: Date | nu
  * that device ends — the member signs in again, and whoever copied it is out
  * (RFC 9700 §4.14.2, RULES Z1).
  */
-async function endSessionOnReuse(row: { userId: string; deviceId?: string | null }, meta: Meta): Promise<never> {
+async function endSessionOnReuse(
+  row: { userId: string; deviceId?: string | null; method?: string | null; authAt?: Date | null },
+  meta: Meta,
+  tokenHash: string,
+): Promise<never> {
   const ended = await RefreshTokenModel.updateMany(
     { userId: row.userId, deviceId: row.deviceId ?? null, revokedAt: null },
     { $set: { revokedAt: new Date(), revokedReason: 'reuse' } },
@@ -761,6 +766,7 @@ async function endSessionOnReuse(row: { userId: string; deviceId?: string | null
   if (ended.modifiedCount > 0) {
     await AuditLogModel.create({ actorType: 'system', action: 'session.refresh_reuse', subjectType: 'user', subjectId: row.userId, deviceId: meta.deviceId, before: { boundTo: row.deviceId ?? null, tokens: ended.modifiedCount } });
   }
+  await recordRefusedRefresh(tokenHash, row, 'token_reuse', meta, 'A session token was presented twice, so the session was ended for safety');
   throw Errors.unauthorized();
 }
 
@@ -793,10 +799,17 @@ async function endSessionOnReuse(row: { userId: string; deviceId?: string | null
 export async function refreshSession(refreshToken: string, meta: Meta) {
   const hash = hashToken(refreshToken);
   const row = await RefreshTokenModel.findOne({ tokenHash: hash });
-  if (!row || row.expiresAt < new Date()) throw Errors.unauthorized();
-  if (row.revokedAt) {
-    if (row.revokedReason === 'replaced') await endSessionOnReuse(row, meta);
+  // Every refusal below is the moment a phone is signed out, so each one
+  // says why in the sign-out log (D-146) before it is thrown.
+  const refuse = async (reason: SessionEndReason | null, detail?: string): Promise<never> => {
+    await recordRefusedRefresh(hash, row, reason, meta, detail);
     throw Errors.unauthorized();
+  };
+  if (!row) return refuse(null);
+  if (row.expiresAt < new Date()) return refuse('expired', `Not opened for over ${env.REFRESH_TOKEN_TTL_DAYS} days`);
+  if (row.revokedAt) {
+    if (row.revokedReason === 'replaced') await endSessionOnReuse(row, meta, hash);
+    return refuse(reasonForRevoked(row.revokedReason));
   }
 
   // Whether this answer moves the row's grace window: a first rotation and
@@ -830,19 +843,21 @@ export async function refreshSession(refreshToken: string, meta: Meta) {
           && Date.now() - now.revokedAt.getTime() <= REFRESH_GRACE_MS;
       }
     }
-    if (!answered) await endSessionOnReuse(row, meta);
+    if (!answered) await endSessionOnReuse(row, meta, hash);
   }
   // A token bound to a device is answered only for that device. A refresh
   // naming no device at all used to skip the check, so a token lifted off a
   // phone worked anywhere by leaving the header out (security audit
   // 2026-11-27, L-1); the app has sent the header on refresh since.
   if (row.deviceId && row.deviceId !== meta.deviceId) {
-    await RefreshTokenModel.updateOne({ _id: row._id }, { $set: { revokedAt: new Date() } });
+    await RefreshTokenModel.updateOne({ _id: row._id }, { $set: { revokedAt: new Date(), revokedReason: 'device_mismatch' } });
     await AuditLogModel.create({ actorType: 'system', action: 'session.device_mismatch', subjectType: 'user', subjectId: row.userId, deviceId: meta.deviceId, before: { boundTo: row.deviceId } });
-    throw Errors.unauthorized();
+    // Most often the member's own phone that has lost its device id (the
+    // header went missing), which is exactly the case worth seeing.
+    return refuse('device_mismatch', `Bound to ${row.deviceId}, presented from ${meta.deviceId ?? 'no device id'}`);
   }
   const user = await UserModel.findById(row.userId);
-  if (!user || user.deletedAt) throw Errors.unauthorized();
+  if (!user || user.deletedAt) return refuse('account_deleted');
 
   // A refresh proves nothing new: the session keeps the time it was last
   // proved, so a token that is merely kept alive never reads as a fresh
@@ -868,9 +883,40 @@ export async function refreshSession(refreshToken: string, meta: Meta) {
   return { accessToken: access.token, refreshToken: next.token, expiresAt: access.expiresAt };
 }
 
-export async function signOut(userId: string, deviceId?: string) {
+/**
+ * What the app may say about a sign-out it asked for (D-146). Lenient on
+ * purpose: a sign-out is never refused for what it said about itself — a
+ * reason a later build invents is simply not kept.
+ */
+export const signOutBody = z.object({
+  /** `apple_disconnected`: the phone saw Apple withdraw this app (RULES O16). */
+  reason: z.enum(['signed_out', 'apple_disconnected']).optional().catch(undefined),
+  /** Where the member pressed it, e.g. `account` or `connection_screen`. */
+  screen: z.string().max(40).optional().catch(undefined),
+}).catch({});
+
+export async function signOut(
+  userId: string,
+  deviceId?: string,
+  said: z.infer<typeof signOutBody> = {},
+  phone: Omit<Meta, 'deviceId' | 'ip' | 'method'> = {},
+) {
   const filter = deviceId ? { userId, deviceId, revokedAt: null } : { userId, revokedAt: null };
-  await RefreshTokenModel.updateMany(filter, { $set: { revokedAt: new Date() } });
+  const live = await RefreshTokenModel.findOne(filter, { method: 1, authAt: 1 }).sort({ createdAt: -1 }).lean();
+  await RefreshTokenModel.updateMany(filter, { $set: { revokedAt: new Date(), revokedReason: 'signed_out' } });
+  await recordSessionEnd({
+    userId,
+    deviceId: deviceId ?? null,
+    reason: said?.reason ?? 'signed_out',
+    source: 'server',
+    detail: [said?.screen ? `Pressed on ${said.screen}` : null, deviceId ? null : 'No device id sent: every phone was signed out']
+      .filter(Boolean).join(' · ') || null,
+    method: live?.method,
+    sessionSince: live?.authAt,
+    platform: phone.platform,
+    appVersion: phone.appVersion,
+    otaUpdate: phone.otaUpdate,
+  });
   // Signed out, the phone stops counting for this account (D-56).
   await stopCounting(userId, deviceId ? { deviceId } : {});
   // And stops being addressable as it (RULES DV7). The FCM token belongs to

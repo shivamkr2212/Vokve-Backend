@@ -5,6 +5,7 @@ import { newId } from '../../lib/ids.js';
 import { compareVersions } from '../../middleware/version.js';
 import { AuditLogModel } from '../platform/models.js';
 import { RefreshTokenModel } from '../identity/models.js';
+import { recordAbandonedInstalls, recordSessionEnd } from '../identity/sessionEnds.service.js';
 import { DeviceModel } from './models.js';
 import { getKV } from '../../db/redis.js';
 import { heartbeatKey } from '../../middleware/device.js';
@@ -47,12 +48,27 @@ export async function registerDevice(userId: string, body: RegisterDeviceBody, r
   if (sessionIssuedAt) {
     const removed = await DeviceModel.findOne({ userId, installId: body.installId, revokedAt: { $ne: null } }, { revokedAt: 1 }).lean();
     if (removed?.revokedAt && sessionIssuedAt.getTime() < removed.revokedAt.getTime() - 1000) {
+      await recordSessionEnd({
+        userId, deviceId: removed._id, reason: 'device_removed', source: 'server',
+        detail: 'This phone was removed from Account → Devices', endedAt: removed.revokedAt,
+        platform: body.platform, appVersion: body.profile.app.version,
+        key: `removed:${removed._id}:${sessionIssuedAt.getTime()}`,
+      });
       throw Errors.unauthorized();
     }
   }
 
   const active = await DeviceModel.countDocuments({ userId, revokedAt: null, installId: { $ne: body.installId } });
   if (active >= config.devices.maxPerAccount) {
+    // A launch on a phone already signed in ends its session on this, and a
+    // sign-in is refused by it: either way "why can't they get in" (D-146).
+    const known = await DeviceModel.findOne({ userId, installId: body.installId }, { _id: 1 }).lean();
+    await recordSessionEnd({
+      userId, deviceId: known?._id ?? null, reason: 'too_many_devices', source: 'server',
+      detail: `${active} other phones already signed in; the limit is ${config.devices.maxPerAccount}`
+        + (known ? '' : ' (refused at sign-in)'),
+      platform: body.platform, appVersion: body.profile.app.version,
+    });
     throw Errors.forbidden('TOO_MANY_DEVICES', `You can use VOKVE on up to ${config.devices.maxPerAccount} devices. Remove one from Account → Devices.`);
   }
 
@@ -99,6 +115,14 @@ export async function registerDevice(userId: string, body: RegisterDeviceBody, r
   if (shared + 1 >= config.devices.flagAtAccountsPerDevice) {
     await AuditLogModel.create({ actorType: 'system', action: 'device.shared', subjectType: 'user', subjectId: userId,
       deviceId: device._id, after: { accounts: shared + 1 } });
+  }
+
+  // A fresh install on a phone whose old install never signed out: its data
+  // was cleared or it was reinstalled (D-146). Only on the first sight of
+  // this install, which is the sign-in on it.
+  if (device.firstSeenAt && new Date(device.firstSeenAt).getTime() === now.getTime()) {
+    await recordAbandonedInstalls(userId, { deviceId: device._id, installId: body.installId, vendorId: body.vendorId },
+      { platform: body.platform, appVersion: body.profile.app.version });
   }
 
   // Bind the session that made this call to the device (RULES DV7).
@@ -242,7 +266,7 @@ export async function revokeDevice(userId: string, deviceId: string, actorDevice
   if (!device) throw Errors.notFound('That device');
   // Revocation must be immediate — drop the heartbeat debounce so the next request re-checks the DB.
   await getKV().del(heartbeatKey(deviceId, userId));
-  await RefreshTokenModel.updateMany({ userId, deviceId, revokedAt: null }, { $set: { revokedAt: new Date() } });
+  await RefreshTokenModel.updateMany({ userId, deviceId, revokedAt: null }, { $set: { revokedAt: new Date(), revokedReason: 'device_removed' } });
   await stopCounting(userId, { deviceId });
   await AuditLogModel.create({ actorType: 'user', actorId: userId, deviceId: actorDeviceId, action: 'device.revoke',
     subjectType: 'device', subjectId: deviceId });

@@ -428,7 +428,7 @@ export async function changePassword(
 
   const revoked = await RefreshTokenModel.updateMany(
     { userId, revokedAt: null, ...(meta.deviceId ? { deviceId: { $ne: meta.deviceId } } : {}) },
-    { $set: { revokedAt: new Date() } },
+    { $set: { revokedAt: new Date(), revokedReason: 'password_changed' } },
   );
   await AuditLogModel.create({ actorType: 'user', actorId: userId, deviceId: meta.deviceId, action: 'user.password_changed', subjectType: 'user', subjectId: userId, after: { revokedSessions: revoked.modifiedCount } });
   return { ok: true, signedOutSessions: revoked.modifiedCount };
@@ -448,7 +448,7 @@ export async function listSessions(userId: string, currentDeviceId?: string): Pr
  */
 export async function signOutOtherSessions(userId: string, currentDeviceId?: string): Promise<{ signedOut: number }> {
   const filter = { userId, revokedAt: null, ...(currentDeviceId ? { deviceId: { $ne: currentDeviceId } } : {}) };
-  const revoked = await RefreshTokenModel.updateMany(filter, { $set: { revokedAt: new Date() } });
+  const revoked = await RefreshTokenModel.updateMany(filter, { $set: { revokedAt: new Date(), revokedReason: 'signed_out_elsewhere' } });
   await DeviceModel.updateMany(
     { userId, revokedAt: null, ...(currentDeviceId ? { _id: { $ne: currentDeviceId } } : {}) },
     { $set: { revokedAt: new Date(), 'push.token': null } },
@@ -684,7 +684,7 @@ export async function purgeAccount(userId: string): Promise<void> {
     ReviewModel.updateMany({ userId }, { $set: { photos: [] } }),
     UserSettingsModel.deleteOne({ _id: userId }),
     NotificationPreferencesModel.deleteOne({ _id: userId }),
-    RefreshTokenModel.updateMany({ userId, revokedAt: null }, { $set: { revokedAt: new Date() } }),
+    RefreshTokenModel.updateMany({ userId, revokedAt: null }, { $set: { revokedAt: new Date(), revokedReason: 'account_deleted' } }),
     DeviceModel.updateMany({ userId }, { $set: { revokedAt: new Date(), 'push.token': null } }),
     // Orders still on their way are stopped; the ledger keeps what was spent.
     OrderModel.updateMany({ userId, status: { $in: ['pending_payment', 'placed', 'confirmed'] } }, { $set: { status: 'cancelled' } }),

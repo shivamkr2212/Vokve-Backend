@@ -6,11 +6,13 @@ import { Errors } from '../../lib/errors.js';
 import { isAvatarUrl } from '../../lib/urls.js';
 import { requireAuth } from '../../middleware/auth.js';
 import { requireDevice } from '../../middleware/device.js';
+import { rateLimit } from '../../middleware/rateLimit.js';
 import { validate } from '../../middleware/validate.js';
 import { AuditLogModel } from '../platform/models.js';
 import { logReading } from '../vitals/service.js';
 import { NotificationPreferencesModel, UserModel, UserSettingsModel } from './models.js';
 import { toUser } from './serialize.js';
+import { appSessionEndsBody, recordAppSessionEnds } from './sessionEnds.service.js';
 
 export const meRouter = Router();
 meRouter.use('/me', requireAuth, requireDevice);
@@ -156,6 +158,22 @@ meRouter.put('/me/notification-preferences', validate('body', prefsBody), async 
   const p = await NotificationPreferencesModel.findOneAndUpdate({ _id: req.ctx.userId }, { $set: set }, { upsert: true, new: true }).lean();
   res.json(prefsOut(p!));
 });
+
+/**
+ * Sign-outs only the phone could see (D-146): its secure storage lost or
+ * could not read the saved sign-in, or the member signed out with no
+ * connection. Kept on the phone and sent once it is signed in again.
+ */
+meRouter.post(
+  '/me/session-ends',
+  rateLimit({ name: 'session-ends', max: 20, windowSeconds: 3600, by: 'user' }),
+  validate('body', appSessionEndsBody),
+  async (req, res) => {
+    res.json(await recordAppSessionEnds(req.ctx.userId!, req.body, {
+      deviceId: req.ctx.deviceId, platform: req.ctx.platform,
+    }));
+  },
+);
 
 function pick(obj: Record<string, unknown>, keys: string[]) {
   return Object.fromEntries(keys.map(k => [k, obj[k]]));

@@ -13,6 +13,7 @@ import {
   updatePolicyBody,
 } from './releases.service.js';
 import { otaQuery, otaReport, type OtaQuery } from './ota.service.js';
+import { fleetSignOuts, fleetSignOutsQuery, memberSignOuts, memberSignOutsQuery, type FleetSignOutsQuery } from './signOuts.service.js';
 import { analyticsOverview, recentSignups } from './analytics.service.js';
 import {
   fleetTrailEvents,
@@ -362,6 +363,16 @@ const loginsQuery = z.object(pageFields(50, 200));
 /** Every sign-in, newest first: when, on which phone, on which build. */
 adminUsersRouter.get('/admin/users/:userId/logins', validate('query', loginsQuery), async (req, res) => {
   res.json(await loginHistory(String(req.params.userId), req.query as unknown as z.infer<typeof loginsQuery>));
+});
+
+/** Why this member's phones were signed out, newest first (D-146). */
+adminUsersRouter.get('/admin/users/:userId/sign-outs', validate('query', memberSignOutsQuery), async (req, res) => {
+  res.json(await memberSignOuts(String(req.params.userId), req.query as unknown as z.infer<typeof memberSignOutsQuery>));
+});
+
+/** Every member's sign-outs in a window, counted by reason (D-146). */
+adminUsersRouter.get('/admin/sign-outs', validate('query', fleetSignOutsQuery), async (req, res) => {
+  res.json(await fleetSignOuts(req.query as unknown as FleetSignOutsQuery));
 });
 
 const activityQuery = z.object({
