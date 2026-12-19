@@ -22,6 +22,12 @@ export interface CountingPeriod {
 export type CountingWindow = [number, number][];
 
 const HOUR_MS = 3_600_000;
+const MINUTE_MS = 60_000;
+/**
+ * How far before the sign-in the phone's `countFrom` may read and still be
+ * that sign-in: it is taken on the phone's clock and the period on ours.
+ */
+const CLOCK_SLACK_MS = 2 * MINUTE_MS;
 
 /**
  * The part of `day` — local to `timezone` — the account counted on the
@@ -94,7 +100,10 @@ export function countingWindow(
  *   previous minute with steps is in the same stretch of the window
  *   (D-134): a lump is everything since the sample before it, so then all
  *   of it was walked signed in. One whose previous minute is before the
- *   sign-in may hold steps from any time before it, and is left out.
+ *   sign-in may hold steps from any time before it, and is left out -
+ *   unless the phone says it counted nothing before that same sign-in
+ *   (`countFrom`, D-148): the first walk after a sign-in with the screen
+ *   off has no minute before it, and arrives as just such a lump.
  * - **Each Health Connect app** keeps the share of its records inside the
  *   window, by their own times; without records, the share of its hours;
  *   without either, nothing — it cannot be told apart.
@@ -126,8 +135,17 @@ export function cutToWindow(
    * or later — is in the same stretch of the window as the lump itself. A
    * lump only ever follows a silence of over a minute, so that minute is
    * always an earlier one.
+   *
+   * Or the phone started counting in that stretch: the tracker drops
+   * whatever its counter moved before `countFrom`, so nothing older can be
+   * in the lump. A `countFrom` from an earlier stretch proves nothing about
+   * the signed-out time between, and is not enough.
    */
+  const countFrom = snapshot.countFrom ?? 0;
+  const startedCountingIn = (stretch: number, minuteStart: number) =>
+    stretch >= 0 && countFrom >= window[stretch][0] - CLOCK_SLACK_MS && countFrom < minuteStart + MINUTE_MS;
   const untimedInside = (minuteStart: number) => {
+    if (startedCountingIn(stretchOf(minuteStart), minuteStart)) return true;
     let before: number | undefined;
     for (const start of withSteps) {
       if (start >= minuteStart) break;

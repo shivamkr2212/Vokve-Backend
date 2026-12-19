@@ -4332,7 +4332,17 @@ export const deviceHealthReportSchema = z.object({
       serviceAlive: z.boolean().optional(),
       /** Should be running and is not: an OEM killed the service. */
       looksDead: z.boolean().optional(),
-      heartbeatAgeMs: z.number().nonnegative().max(2_592_000_000).optional(),
+      /**
+       * Ms since the counting service's last heartbeat. The tracker answers
+       * -1 when there has been none, and builds up to 1.3 sent it as it
+       * came: read as "not known", never refused, or a phone whose counter
+       * never started - the one most worth hearing from - could not report.
+       * An age past 30 days is held there for the same reason.
+       */
+      heartbeatAgeMs: z
+        .number()
+        .transform(age => (age < 0 ? undefined : Math.min(age, 2_592_000_000)))
+        .optional(),
       recoveryCount: z.number().int().nonnegative().max(100_000).optional(),
       lastRecoveryReason: z.string().trim().max(40).nullable().optional(),
       batteryOptimizationEnabled: z.boolean().optional(),

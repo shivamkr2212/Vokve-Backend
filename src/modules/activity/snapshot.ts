@@ -102,6 +102,13 @@ export const signedSnapshotSchema = z.object({
   gatedSteps: count.min(0).default(0),
   sensor: z.string().default('none'),
   coverageStartAt: count.default(0),
+  /**
+   * The instant before which the phone counts nothing, its own steps or any
+   * app's (tracker 2.7, `setCountFrom`): the app sets it to the sign-in.
+   * Epoch ms on the phone's clock; null when it was never set. Read by the
+   * sign-in cut (`counting.ts`).
+   */
+  countFrom: count.nullish(),
   sources: z.array(sourceSchema).default([]),
   sourcesStatus: z.string().default('not_consulted'),
   resolved: z

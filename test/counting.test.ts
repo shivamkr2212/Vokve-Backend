@@ -174,6 +174,37 @@ describe('counting from sign-in (D-56): the part of a day that counts', () => {
     expect(apart.snapshot.minutes?.reduce((sum, m) => sum + m.untimedSteps, 0)).toBe(0);
   });
 
+  it('keeps the first lump after a sign-in when the phone counted nothing before it (D-148)', () => {
+    // A Tecno signed in at 00:13:14, its counter told so at 00:13:23; the
+    // first walk, screen off, arrived as 68 steps at once at 00:18.
+    const signIn = at(DAY, '00:13') + 14_000;
+    const lump = { minuteStart: at(DAY, '00:18'), steps: 0, untimedSteps: 68, chargingSteps: 0, stillSteps: 0, vehicleSteps: 0 };
+    const cutWith = (countFrom: number | null | undefined, window: [number, number][] = [[signIn, at('2026-10-02', '00:00')]]) => {
+      const payload = { ...snapshotPayload({ date: DAY, nonce: 'n', deviceSteps: 68, walkingMinutes: 0 }), countFrom };
+      payload.minutes = [lump];
+      return cutToWindow(signedSnapshotSchema.parse(payload), window);
+    };
+
+    const first = cutWith(signIn + 9_000);
+    expect(first.snapshot.deviceSteps).toBe(68);
+    expect(first.leftOut).toBe(0);
+    // A phone whose clock runs a little behind ours says it a little early.
+    expect(cutWith(signIn - 40_000).snapshot.deviceSteps).toBe(68);
+
+    // A phone that does not say, as before 2.7, is cut as it always was.
+    expect(cutWith(undefined).snapshot.deviceSteps).toBe(0);
+    expect(cutWith(null).snapshot.deviceSteps).toBe(0);
+    // Counting since well before the sign-in: the lump may be older than it.
+    expect(cutWith(signIn - 10 * 60_000).snapshot.deviceSteps).toBe(0);
+    // And since an earlier sign-in of the same day, with a sign-out between.
+    expect(
+      cutWith(at(DAY, '00:02'), [
+        [at(DAY, '00:01'), at(DAY, '00:08')],
+        [signIn, at('2026-10-02', '00:00')],
+      ]).snapshot.deviceSteps,
+    ).toBe(0);
+  });
+
   it('does not count a vehicle gate\u2019s steps as steps the sign-in took away (A29)', () => {
     // The counter reported 2,600: 1,000 walked before the sign-in, 500 after,
     // and 1,100 the phone held back as a bus shaking it. The gated share is

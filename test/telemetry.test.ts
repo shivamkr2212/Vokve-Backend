@@ -268,6 +268,24 @@ describe('telemetry: whether the phone is working (RULES P17)', () => {
     expect(rows[0].appVersion).toBe('1.0.0');
   });
 
+  it('takes the report of a counter that has not beaten yet, or not for months', async () => {
+    const session = await signUpAndRegister();
+    const sendAge = (heartbeatAgeMs: number) =>
+      request(app)
+        .put('/v1/me/device-health')
+        .set(authed(session))
+        .send({ ...report, tracking: { ...report.tracking, heartbeatAgeMs } });
+    const stored = () => DeviceHealthModel.findOne({ userId: session.userId }).lean();
+
+    // -1 is how the tracker says "none yet"; builds up to 1.3 send it on.
+    expect((await sendAge(-1)).status).toBe(200);
+    expect((await stored())?.tracking).toMatchObject({ looksDead: true });
+    expect((await stored())?.tracking?.heartbeatAgeMs ?? null).toBeNull();
+
+    expect((await sendAge(90 * 86_400_000)).status).toBe(200);
+    expect((await stored())?.tracking?.heartbeatAgeMs).toBe(2_592_000_000);
+  });
+
   it('the operator reads it beside the faults and the last upload', async () => {
     const session = await signUpAndRegister();
     await request(app).put('/v1/me/device-health').set(authed(session)).send(report);
