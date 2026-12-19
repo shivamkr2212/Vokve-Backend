@@ -83,6 +83,20 @@ export const stepsConfigPatch = z
               })
               .strict()
               .partial(),
+            /**
+             * Sending with the app closed (A28f). Every phone that walks
+             * answers to these, so the floors keep a typo from turning
+             * each few steps into an upload.
+             */
+            stepsDueBroadcast: z
+              .object({
+                enabled: z.boolean(),
+                everySteps: z.number().int().min(100).max(20_000),
+                everyMinutes: z.number().int().min(10).max(1440),
+                minGapMinutes: z.number().int().min(5).max(240),
+              })
+              .strict()
+              .partial(),
           })
           .strict()
           .partial(),

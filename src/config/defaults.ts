@@ -720,6 +720,21 @@ export const CONFIG_DEFAULTS = {
         /** Unused from tracker 2.9 (was: seconds of vibration before a step was held back). */
         engageSeconds: 2,
       },
+      /**
+       * When the phone sends with the app closed (A28f, tracker 2.14,
+       * Android): the counting service is awake anyway, and says when there
+       * is something new. It is how much of a walk goes with the app's data
+       * or a lost phone, against an upload per phone each time.
+       */
+      stepsDueBroadcast: {
+        enabled: true,
+        /** New steps that make an upload due. */
+        everySteps: 500,
+        /** Minutes after which any new step does. */
+        everyMinutes: 30,
+        /** The least minutes between two made due by `everySteps`. */
+        minGapMinutes: 10,
+      },
     },
     /** When and what the phone sends (BACKEND §7.3). */
     sync: {

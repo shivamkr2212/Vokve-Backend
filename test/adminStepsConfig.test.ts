@@ -78,6 +78,34 @@ describe('admin: the step pipeline’s knobs', () => {
     expect(await served()).toMatchObject({ minPeakRatio: 0.2 });
   });
 
+  it('says how often a closed app sends, and the phone is served it (A28f)', async () => {
+    const session = await signUpAndRegister();
+    const served = async () =>
+      (await request(app).get('/v1/activity/config').set(authed(session))).body.tracker.stepsDueBroadcast;
+    const save = (stepsDueBroadcast: object) =>
+      request(app)
+        .put('/v1/admin/config/steps')
+        .set(ADMIN)
+        .send({ patch: { activity: { tracker: { stepsDueBroadcast } } } });
+    expect(await served()).toEqual({ enabled: true, everySteps: 500, everyMinutes: 30, minGapMinutes: 10 });
+
+    // One key alone leaves the rest as they are.
+    const slower = await save({ everySteps: 1000 });
+    expect(slower.status).toBe(200);
+    expect(slower.body.overrides).toEqual([
+      { path: 'activity.tracker.stepsDueBroadcast.everySteps', value: 1000, default: 500 },
+    ]);
+    expect(await served()).toEqual({ enabled: true, everySteps: 1000, everyMinutes: 30, minGapMinutes: 10 });
+    expect((await save({ enabled: false })).status).toBe(200);
+    expect(await served()).toMatchObject({ enabled: false, everySteps: 1000 });
+
+    // An upload every few steps, from every phone, is a typo.
+    expect((await save({ everySteps: 5 })).status).toBe(422);
+    expect((await save({ everyMinutes: 1 })).status).toBe(422);
+    expect((await save({ minGapMinutes: 0 })).status).toBe(422);
+    expect(await served()).toMatchObject({ everySteps: 1000, everyMinutes: 30, minGapMinutes: 10 });
+  });
+
   it('refuses a patch the config validator would reject, and writes nothing', async () => {
     // A per-source cap above the daily ceiling (RULES E8c).
     const res = await request(app)

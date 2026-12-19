@@ -232,6 +232,25 @@ export const activityConfigSchema = z.object({
         maxZeroCrossingRate: 9,
         engageSeconds: 2,
       }),
+    /**
+     * When the phone sends with the app closed (A28f, tracker 2.14, Android):
+     * `everySteps` new steps and `minGapMinutes` since the last time, or any
+     * new step after `everyMinutes`. Defaulted to what the app did before the
+     * server could say.
+     */
+    stepsDueBroadcast: z
+      .object({
+        enabled: z.boolean(),
+        everySteps: z.number().int().positive(),
+        everyMinutes: z.number().int().positive(),
+        minGapMinutes: z.number().int().nonnegative(),
+      })
+      .default({
+        enabled: true,
+        everySteps: 500,
+        everyMinutes: 30,
+        minGapMinutes: 10,
+      }),
     /** Where Health Connect sends someone who asks why the app wants their steps. */
     privacyPolicyUrl: z.string(),
   }),
