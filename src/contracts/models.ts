@@ -174,6 +174,11 @@ export const stepIngestResultSchema = z.object({
   duplicate: z.boolean().default(false),
   /** Step coins this snapshot put in escrow. 0 while step coins are off. */
   coinsHeld: z.number().nonnegative().default(0),
+  /**
+   * Step coins this snapshot paid straight into the wallet: a clean day's,
+   * while ⚙ `coins.steps.instant` is on (D-150). 0 while step coins are off.
+   */
+  coinsCredited: z.number().nonnegative().default(0),
   /** ISO-8601: when those coins are due out of escrow, or null. */
   releaseAfter: z.string().nullable().default(null),
   /** This snapshot took the day to the step goal and earned it for the streak. */

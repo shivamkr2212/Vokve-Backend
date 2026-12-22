@@ -1,7 +1,9 @@
 import { getConfig } from '../../config/remote.js';
 import { addDays, localDayOf } from '../../lib/dates.js';
 import { dailyActivitySchema, type DailyActivity } from '../../contracts/index.js';
-import { hold, type EarnResult } from '../economy/service.js';
+import { heldBackReason } from '../economy/holds.service.js';
+import { CoinHoldModel, CoinLedgerModel } from '../economy/models.js';
+import { credit, hold, type EarnResult } from '../economy/service.js';
 import { ActivityDailyModel } from './models.js';
 
 /** `askedBy`: the phone asking, whose own share of the day the answer carries (D-134). */
@@ -68,7 +70,10 @@ export interface StepCredit extends EarnResult {
 /**
  * Step credit for a day, by high-water mark (RULES A4, D-26):
  *   owed = floor(min(verified, tierCap) / unitSteps) × coinsPerUnit − already
- * The coins go to escrow (`hold`), which also consumes the daily ceiling.
+ * A clean day's coins go straight to the wallet (`credit`, ⚙
+ * `coins.steps.instant`, RULES E15a, D-150), answerable for the tier's hold
+ * window by `settleInstantStepCredits`; any other day's go to escrow
+ * (`hold`), as every day's did before. Either consumes the daily ceiling.
  * The rollup calls this once `coins.steps.enabled` is on; the dev endpoint
  * calls it directly. In shadow mode (RULES T9) every user is `normal` here —
  * the tier's cap and window are computed elsewhere, never applied.
@@ -89,13 +94,25 @@ export async function creditStepsForDay(userId: string, localDay: string, verifi
   const holdHours = (config.trust.holdHours as Record<string, number | null>)[tier];
   const releaseAfter = holdHours === null ? null : new Date(Date.now() + (holdHours ?? 72) * 3_600_000);
 
-  // A fresh reference per tranche keeps each incremental hold idempotent while the day's total grows.
-  const result = await hold(
-    { userId, source: 'steps', referenceType: 'activity_day', referenceId: `${localDay}:${units}`, amount: owed,
-      title: `${countable.toLocaleString('en-IN')} steps walked`, localDay },
-    releaseAfter,
-  );
-  if (result.status === 'held' || result.status === 'cap_reached') {
+  // A fresh reference per tranche keeps each incremental credit or hold
+  // idempotent while the day's total grows. The same reference either way:
+  // `credit` only looks in the ledger and `hold` only in escrow, so a
+  // tranche one path already took (a run that died before the mark below,
+  // then the day changing path) is found here and not paid a second time.
+  const event = {
+    userId, source: 'steps' as const, referenceType: 'activity_day', referenceId: `${localDay}:${units}`, amount: owed,
+    title: `${countable.toLocaleString('en-IN')} steps walked`, localDay,
+  };
+  const ref = { userId, source: 'steps', referenceType: 'activity_day', referenceId: event.referenceId };
+  const [paid, held] = await Promise.all([CoinLedgerModel.exists(ref), CoinHoldModel.exists(ref)]);
+  const result: EarnResult = paid || held
+    ? { granted: 0, requested: owed, capped: 0, status: 'already_done' }
+    : (await heldBackReason(userId, localDay, tier)) === null
+      ? await credit(event)
+      : await hold(event, releaseAfter);
+  // `already_done` here is this tranche found already paid or held — a run
+  // that died before the mark below — so the mark catches up with it.
+  if (result.status === 'held' || result.status === 'credited' || result.status === 'cap_reached' || result.status === 'already_done') {
     await ActivityDailyModel.updateOne(
       { _id: `${userId}:${localDay}` },
       { $setOnInsert: { _id: `${userId}:${localDay}`, userId, localDay }, $set: { stepsCredited: units * config.coins.steps.unitSteps } },

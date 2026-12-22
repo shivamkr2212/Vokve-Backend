@@ -78,6 +78,7 @@ export interface IngestResponse {
   day: DailyActivity;
   duplicate: boolean;
   coinsHeld: number;
+  coinsCredited: number;
   releaseAfter: string | null;
   streakEarned: boolean;
 }
@@ -92,7 +93,11 @@ export async function ingestSnapshot(ctx: IngestContext, body: IngestBody, now =
 
   // The same snapshot again is answered as it was the first time (A10).
   const seen = await StepUploadModel.findOne({ userId: ctx.userId, payloadSha256 }, { response: 1 }).lean();
-  if (seen?.response) return { ...(seen.response as IngestResponse), duplicate: true };
+  if (seen?.response) {
+    // An answer stored before D-150 has no `coinsCredited`.
+    const stored = seen.response as Omit<IngestResponse, 'coinsCredited'> & { coinsCredited?: number };
+    return { ...stored, coinsCredited: stored.coinsCredited ?? 0, duplicate: true };
+  }
 
   // The hash and the signature are over these bytes, and nothing else.
   if (sha256Hex(snapshot.signedPayload) !== payloadSha256) {

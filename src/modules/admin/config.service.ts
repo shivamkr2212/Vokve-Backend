@@ -193,6 +193,8 @@ export const stepsConfigPatch = z
             enabled: z.boolean(),
             unitSteps: z.number().int().min(1).max(10_000),
             coinsPerUnit: z.number().min(0).max(100),
+            /** A clean day pays at once, answerable for the tier's hold window (D-150). */
+            instant: z.boolean(),
           })
           .strict()
           .partial(),

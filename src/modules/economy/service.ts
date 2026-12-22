@@ -9,11 +9,12 @@ import { balanceRaised } from './events.js';
 import { CoinBalanceModel, CoinDailyCapModel, CoinHoldModel, CoinLedgerModel, type CoinSource } from './models.js';
 
 /**
- * The only door to the ledger (RULES D1, D-03). Four verbs:
- *   credit  — pay coins now (workout, streak, challenge, referral, refund)
- *   hold    — escrow coins (steps), released or voided later
- *   release — move a hold into the ledger
- *   debit   — spend coins (purchase, streak restore)
+ * The only door to the ledger (RULES D1, D-03). Five verbs:
+ *   credit   — pay coins now (workout, streak, challenge, referral, refund; steps of a clean day, D-150)
+ *   hold     — escrow coins (steps), released or voided later
+ *   release  — move a hold into the ledger
+ *   debit    — spend coins (purchase, streak restore)
+ *   clawback — take back a day's step coins paid at once, when the day is later found wanting
  * Each is one MongoDB transaction and idempotent by (user, source, referenceType, referenceId).
  */
 
@@ -182,6 +183,64 @@ export async function voidHold(holdId: string, reason: string): Promise<'voided'
     if (!h) return 'noop';
     await CoinBalanceModel.updateOne({ _id: h.userId }, { $inc: { pendingMc: -h.amountMc } }, { session });
     return 'voided';
+  });
+}
+
+export interface StepClawback {
+  status: 'clawed_back' | 'nothing_to_take' | 'already_done';
+  /** What the day's coins came to. */
+  owed: number;
+  /** What the balance gave back. */
+  taken: number;
+  /** What it could not: coins already spent. Left for a person to answer (D-150). */
+  short: number;
+  ledgerId: string | null;
+}
+
+/**
+ * Takes back step coins that were paid at once for a day later found wanting
+ * (RULES E15a, D-150) — what voiding the hold did when they were held.
+ *
+ * A compensating row, never an edit (RULES E2), in the shape every reversal
+ * has: `refund`, `adjustment`, `reversal:activity_day:<day>`, so the history
+ * says which day it is about (E17) and the unique index makes it once per
+ * day. The balance cannot go below zero, so coins already spent are not
+ * taken: the row is what the balance held, and the rest is returned as
+ * `short` for the caller to record. `lifetimeEarned` is left alone — it is
+ * the sum of the positive rows (E5) — and so is the daily ceiling, as a
+ * voided hold leaves it.
+ */
+export async function clawbackStepDay(
+  input: { userId: string; localDay: string; amountMc: number; reason: string; actor?: string },
+): Promise<StepClawback> {
+  const owed = toCoins(input.amountMc);
+  const referenceId = `reversal:activity_day:${input.localDay}`;
+  return withTransaction(async session => {
+    const existing = await CoinLedgerModel.findOne({ userId: input.userId, source: 'refund', referenceType: 'adjustment', referenceId })
+      .session(session).lean();
+    if (existing) return { status: 'already_done', owed, taken: toCoins(-existing.amountMc), short: 0, ledgerId: existing._id };
+
+    const balance = await CoinBalanceModel.findById(input.userId).session(session).lean();
+    const takeMc = Math.max(0, Math.min(input.amountMc, balance?.balanceMc ?? 0));
+    if (takeMc === 0) return { status: 'nothing_to_take', owed, taken: 0, short: owed, ledgerId: null };
+
+    // Conditional like every debit (E4): a spend that landed since the read
+    // fails the transaction here and it runs again on the balance that is left.
+    const after = await CoinBalanceModel.findOneAndUpdate(
+      { _id: input.userId, balanceMc: { $gte: takeMc } },
+      { $inc: { balanceMc: -takeMc } },
+      { session, new: true },
+    ).lean();
+    if (!after) throw new ApiError(409, 'BALANCE_MOVED', 'The balance moved; try again.');
+
+    const ledgerId = newId('led');
+    await CoinLedgerModel.create([{
+      _id: ledgerId, userId: input.userId, amountMc: -takeMc, source: 'refund',
+      title: 'Step coins reversed — the day failed its checks',
+      referenceType: 'adjustment', referenceId, actor: input.actor ?? 'system',
+    }], { session });
+    logger.info({ userId: input.userId, localDay: input.localDay, reason: input.reason, owedMc: input.amountMc, takenMc: takeMc }, 'economy.step_clawback');
+    return { status: 'clawed_back', owed, taken: toCoins(takeMc), short: toCoins(input.amountMc - takeMc), ledgerId };
   });
 }
 

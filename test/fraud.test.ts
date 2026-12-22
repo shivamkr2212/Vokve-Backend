@@ -274,8 +274,8 @@ describe('fraud: the review queue (RULES A27)', () => {
    * four, which is a doubt rather than a refusal — so there are coins in
    * escrow for a confirmation to void.
    */
-  async function flagged(): Promise<{ session: Session; date: string; flagId: string }> {
-    await setConfig('coins', { steps: { enabled: true } });
+  async function flagged(instant = false): Promise<{ session: Session; date: string; flagId: string }> {
+    await setConfig('coins', { steps: { enabled: true, instant } });
     const { session, key } = await attested();
     const { date } = await send(session, key, {
       deviceSteps: 20_000,
@@ -350,6 +350,33 @@ describe('fraud: the review queue (RULES A27)', () => {
     expect(await FraudFlagModel.findById(flagId).lean()).toMatchObject({ status: 'dismissed' });
     expect(await AuditLogModel.countDocuments({ action: 'fraud.dismissed', subjectId: session.userId })).toBe(1);
     expect((await request(app).post('/v1/admin/fraud/flags/flg_nobody/dismiss').set(ADMIN).send({})).status).toBe(404);
+  });
+
+  it('with paying at once on, confirming a flag takes back what the day was paid, even in shadow mode (T7, D-150)', async () => {
+    const { session, date, flagId } = await flagged(true);
+    expect(await CoinHoldModel.countDocuments({ userId: session.userId })).toBe(0);
+    const paid = await CoinLedgerModel.find({ userId: session.userId, source: 'steps' }).lean();
+    const owedMc = paid.reduce((total, row) => total + row.amountMc, 0);
+    expect(owedMc).toBeGreaterThan(0);
+
+    const res = await request(app).post(`/v1/admin/fraud/flags/${flagId}/confirm`).set(ADMIN).send({ note: 'shaken phone' });
+    expect(res.status).toBe(200);
+    expect(res.body.voided).toEqual([]);
+    expect(res.body.clawedBack).toMatchObject({ owed: owedMc / 1000, taken: owedMc / 1000, short: 0 });
+    expect(await CoinLedgerModel.findOne({ userId: session.userId, referenceId: `reversal:activity_day:${date}` }).lean())
+      .toMatchObject({ amountMc: -owedMc, source: 'refund', actor: 'admin' });
+
+    // The case file says what the day gave back.
+    const file = await request(app).get(`/v1/admin/fraud/users/${session.userId}`).set(ADMIN);
+    expect(file.body.days[0].clawback).toMatchObject({ reason: expect.stringContaining('fraud flag confirmed'), taken: owedMc / 1000 });
+  });
+
+  it('with paying at once on, dismissing a flag leaves the coins in the wallet', async () => {
+    const { session, flagId } = await flagged(true);
+    const res = await request(app).post(`/v1/admin/fraud/flags/${flagId}/dismiss`).set(ADMIN).send({});
+    expect(res.status).toBe(200);
+    expect(res.body.clawedBack).toBeNull();
+    expect(await CoinLedgerModel.countDocuments({ userId: session.userId, source: 'refund' })).toBe(0);
   });
 
   it('re-scores a day from the evidence already stored, so a threshold can be judged on a real one', async () => {

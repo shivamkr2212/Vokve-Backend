@@ -36,6 +36,19 @@ const activityDailySchema = new Schema(
     scoredAt: { type: Date, default: undefined },
     /** High-water mark: steps already paid or held for this day (RULES A4). */
     stepsCredited: { type: Number, default: 0 },
+    /**
+     * Set once when coins this day was paid at once were taken back (RULES
+     * E15a, D-150): why, what they came to, what the balance gave back and
+     * what it could not. Its presence is also what sends the day's later
+     * coins to escrow — a day found wanting does not pay at once again.
+     */
+    clawback: {
+      type: new Schema(
+        { at: Date, reason: String, owedMc: Number, takenMc: Number, shortMc: Number, ledgerId: String, actor: String },
+        { _id: false },
+      ),
+      default: undefined,
+    },
   },
   { timestamps: true, collection: 'activity_daily' },
 );

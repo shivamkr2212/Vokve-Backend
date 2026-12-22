@@ -185,6 +185,8 @@ export async function memberConfig(userId: string) {
       },
       coins: {
         enabled: config.coins.steps.enabled,
+        /** A clean day pays at once rather than waiting out `holdHours` (D-150). */
+        instant: config.coins.steps.instant,
         per1000: Math.round((1000 / config.coins.steps.unitSteps) * config.coins.steps.coinsPerUnit * 1000) / 1000,
         sourceCap: config.coins.sourceCaps.steps,
         dailyCap: config.coins.dailyCap,

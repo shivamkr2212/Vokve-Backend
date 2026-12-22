@@ -14,6 +14,7 @@ import { refreshLeaderboardScore } from '../leaderboard/service.js';
 import { markEarned } from '../streak/service.js';
 import { SHAKE_FLAG_KINDS, scoreDay, type DeviceInput, type DayFlag } from './layers.js';
 import { ActivityDailyModel, DeviceDayModel } from './models.js';
+import { settleInstantStepCredits } from '../economy/holds.service.js';
 import { creditStepsForDay, getDay } from './service.js';
 import { countedOf, hourFinder, type DeviceDayEvidence } from './snapshot.js';
 
@@ -21,7 +22,8 @@ import { countedOf, hourFinder, type DeviceDayEvidence } from './snapshot.js';
  * One user's day, scored from every device that sent it (ARCHITECTURE §5.3
  * steps 6–10): the day's figures into `activity_daily`, what the layers
  * found into `fraud_flags`, the trust score after it, and — only once
- * ⚙ `coins.steps.enabled` is on — the step coins into escrow.
+ * ⚙ `coins.steps.enabled` is on — the step coins into the wallet, or into
+ * escrow for a day that is not clean (D-150).
  *
  * Run inline after each accepted snapshot, so the response carries the day
  * as it now stands; idempotent, so running it again changes nothing that
@@ -48,6 +50,8 @@ export interface DeviceProof {
 export interface RollupResult {
   day: DailyActivity;
   coinsHeld: number;
+  /** Step coins this run paid straight into the wallet (D-150). */
+  coinsCredited: number;
   releaseAfter: string | null;
   /** The day reached the step goal with this run and was earned for the streak. */
   streakEarned: boolean;
@@ -65,7 +69,7 @@ export async function rollupDay(userId: string, localDay: string, now = new Date
     ActivityDailyModel.find({ userId, localDay: { $lt: localDay } }, { localDay: 1, pedometerSteps: 1 })
       .sort({ localDay: -1 }).limit(7).lean(),
   ]);
-  if (deviceDays.length === 0) return { day: await getDay(userId, localDay, askedBy), coinsHeld: 0, releaseAfter: null, streakEarned: false };
+  if (deviceDays.length === 0) return { day: await getDay(userId, localDay, askedBy), coinsHeld: 0, coinsCredited: 0, releaseAfter: null, streakEarned: false };
 
   // An operator's override (D-88): a phone whose day was rejected by hand is
   // not evidence any more. Refusing every phone of a day is refused where
@@ -279,10 +283,20 @@ export async function rollupDay(userId: string, localDay: string, now = new Date
   const today = localDayOf(now, zone);
   await updateTrust(userId, today, now).catch(err => logger.warn({ err, userId }, 'trust.update_failed'));
 
+  // Coins the day was paid at once answer to what this scoring found, before
+  // it pays anything more (RULES E15a, D-150): a day now unverified, or with a
+  // hard flag it did not have when it was paid, gives them back — and pays
+  // its later tranches into escrow.
+  if (config.coins.steps.enabled) {
+    await settleInstantStepCredits(userId, localDay, { now })
+      .catch(err => logger.error({ err, userId, localDay }, 'holds.settle_failed'));
+  }
+
   // The day's own step coins first: they are what the day earned, and the
   // bonuses that follow from it — a milestone, a challenge — take what the
   // daily ceiling leaves rather than crowding the steps out of it (RULES E8).
   let coinsHeld = 0;
+  let coinsCredited = 0;
   let releaseAfter: Date | null = null;
   if (config.coins.steps.enabled && score.verifiedSteps > 0) {
     const tier = (await UserModel.findById(userId, { trust: 1 }).lean())?.trust?.tier ?? 'normal';
@@ -291,6 +305,7 @@ export async function rollupDay(userId: string, localDay: string, now = new Date
       coinsHeld = credit.granted;
       releaseAfter = credit.releaseAfter;
     }
+    if (credit.status === 'credited') coinsCredited = credit.granted;
   }
 
   // Verified steps at or above the user's own goal earn the day for the
@@ -312,7 +327,7 @@ export async function rollupDay(userId: string, localDay: string, now = new Date
   await evaluateChallenges(userId, localDay, zone, now).catch(err => logger.warn({ err, userId, localDay }, 'challenges.evaluate_failed'));
   await refreshLeaderboardScore(userId, localDay, now).catch(err => logger.warn({ err, userId, localDay }, 'leaderboard.refresh_failed'));
 
-  return { day: await getDay(userId, localDay, askedBy), coinsHeld, releaseAfter: releaseAfter?.toISOString() ?? null, streakEarned };
+  return { day: await getDay(userId, localDay, askedBy), coinsHeld, coinsCredited, releaseAfter: releaseAfter?.toISOString() ?? null, streakEarned };
 }
 
 /**

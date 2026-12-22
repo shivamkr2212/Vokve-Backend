@@ -3,6 +3,7 @@ import { Errors } from '../../lib/errors.js';
 import { addDays, localDayOf } from '../../lib/dates.js';
 import { ActivityDailyModel } from '../activity/models.js';
 import { rollupDay } from '../activity/rollup.service.js';
+import { settleInstantStepCredits } from '../economy/holds.service.js';
 import { CoinHoldModel } from '../economy/models.js';
 import { voidHold } from '../economy/service.js';
 import { UserModel } from '../identity/models.js';
@@ -201,6 +202,16 @@ export async function fraudCase(userId: string, days: number) {
       layers: day.layers ?? null,
       flags: day.flags ?? [],
       hardRejects: day.hardRejects ?? [],
+      /** Coins it was paid at once and gave back (D-150); `short` is what had already been spent. */
+      clawback: day.clawback
+        ? {
+            at: iso(day.clawback.at),
+            reason: day.clawback.reason ?? null,
+            owed: toCoins(day.clawback.owedMc ?? 0),
+            taken: toCoins(day.clawback.takenMc ?? 0),
+            short: toCoins(day.clawback.shortMc ?? 0),
+          }
+        : null,
       deviceCount: day.deviceCount ?? 0,
       /** Per device: what it counted, what it proved, and what the layers made of it. */
       devices: ((day.breakdown as { devices?: Record<string, unknown>[] } | undefined)?.devices ?? []).map(device => ({
@@ -242,16 +253,24 @@ export interface VerdictResult {
   flag: { id: string; kind: string; localDay: string; severity: string; status: string };
   /** Holds voided by a confirmation (RULES T7); empty on a dismissal. */
   voided: { id: string; amount: number }[];
+  /**
+   * Coins the day was paid at once and a confirmation took back (RULES T7,
+   * E15a, D-150): what they came to, what the balance gave back, and what it
+   * could not because it was already spent. Null when there were none.
+   */
+  clawedBack: { owed: number; taken: number; short: number } | null;
   trust: { score: number; tier: string; previousTier: string } | null;
 }
 
 /**
- * Confirms a flag: the day's step coins in escrow are voided (RULES T7) and
- * the trust score is recomputed with the flag no longer in doubt.
+ * Confirms a flag: the day's step coins in escrow are voided (RULES T7), the
+ * coins it was paid at once inside its hold window are taken back (E15a,
+ * D-150 — what voiding them did while every day was held), and the trust
+ * score is recomputed with the flag no longer in doubt.
  *
- * Only what the day was *holding* is voided. Coins already released are a
- * ledger entry, and a ledger is corrected by a compensating row (RULES E2) —
- * a clawback, which is a decision about money and belongs with the
+ * Coins a released hold paid, or paid at once longer ago than the window,
+ * are left: a ledger is corrected by a compensating row (RULES E2) — a
+ * clawback, which is a decision about money and belongs with the
  * operator's own tools rather than behind a button in a review queue.
  */
 export async function confirmFlag(actor: string, flagId: string, note?: string): Promise<VerdictResult> {
@@ -276,6 +295,7 @@ async function decide(
   await FraudFlagModel.updateOne({ _id: flagId }, { $set: { status, reviewedAt: new Date(), reviewedBy: actor, reviewNote: note ?? null } });
 
   const voided: VerdictResult['voided'] = [];
+  let clawedBack: VerdictResult['clawedBack'] = null;
   if (status === 'confirmed') {
     const holds = await CoinHoldModel.find({
       userId: flag.userId,
@@ -289,6 +309,11 @@ async function decide(
         voided.push({ id: hold._id, amount: toCoins(hold.amountMc) });
       }
     }
+    const settled = await settleInstantStepCredits(flag.userId, flag.localDay, {
+      force: `fraud flag confirmed: ${flag.kind}`,
+      actor,
+    });
+    if (settled.outcome === 'clawed_back') clawedBack = { owed: settled.owed, taken: settled.taken, short: settled.short };
   }
 
   await AuditLogModel.create({
@@ -298,13 +323,14 @@ async function decide(
     subjectType: 'user',
     subjectId: flag.userId,
     before: { status: before },
-    after: { status, flagId, kind: flag.kind, localDay: flag.localDay, voided: voided.length, note: note ?? null },
+    after: { status, flagId, kind: flag.kind, localDay: flag.localDay, voided: voided.length, clawedBack, note: note ?? null },
   });
 
   const trust = await updateTrust(flag.userId, flag.localDay).catch(() => null);
   return {
     flag: { id: flagId, kind: flag.kind, localDay: flag.localDay, severity: flag.severity, status },
     voided,
+    clawedBack,
     trust,
   };
 }

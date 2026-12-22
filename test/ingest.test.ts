@@ -15,7 +15,9 @@ import {
 } from '../src/modules/activity/models.js';
 import { DeviceModel } from '../src/modules/devices/models.js';
 import { CoinBalanceModel, CoinHoldModel, CoinLedgerModel } from '../src/modules/economy/models.js';
-import { releaseDueHolds } from '../src/modules/economy/holds.service.js';
+import { releaseDueHolds, settleInstantStepCredits } from '../src/modules/economy/holds.service.js';
+import { debit } from '../src/modules/economy/service.js';
+import { creditStepsForDay } from '../src/modules/activity/service.js';
 import { resummariseDeviceDay } from '../src/modules/activity/ingest.service.js';
 import { dismissFlag, rescoreDay } from '../src/modules/admin/fraud.service.js';
 import { FraudFlagModel } from '../src/modules/integrity/models.js';
@@ -493,8 +495,8 @@ describe('step coins (Phase 2: off; RULES E15)', () => {
     expect(await CoinHoldModel.countDocuments({ userId: session.userId })).toBe(0);
   });
 
-  it('switched on, a verified day is held, and the hourly job pays it out once its window has passed', async () => {
-    await setConfig('coins', { steps: { enabled: true } });
+  it('with paying at once off, a verified day is held, and the hourly job pays it out once its window has passed', async () => {
+    await setConfig('coins', { steps: { enabled: true, instant: false } });
     const { session, key } = await attested();
     const res = await post(session, await snapshotFor(session, key, { deviceSteps: 12_000 }));
     expect(res.body.coinsHeld).toBeCloseTo(11.4, 5);
@@ -511,7 +513,7 @@ describe('step coins (Phase 2: off; RULES E15)', () => {
   });
 
   it('out of shadow mode, a hold whose day has since been found wanting is voided', async () => {
-    await setConfig('coins', { steps: { enabled: true } });
+    await setConfig('coins', { steps: { enabled: true, instant: false } });
     await setConfig('trust', { shadow: false });
     const { session, key } = await attested();
     await post(session, await snapshotFor(session, key, { deviceSteps: 10_000 }));
@@ -534,7 +536,7 @@ describe('step coins: a day shaken through most of it goes to a person (D-139, D
   const mostly = [shake, shake, shake, walk, shake];
 
   it('out of shadow mode a sample or two shaken costs its minutes, and the hold is paid on time', async () => {
-    await setConfig('coins', { steps: { enabled: true } });
+    await setConfig('coins', { steps: { enabled: true, instant: false } });
     await setConfig('trust', { shadow: false });
     const { session, key } = await attested();
     const res = await post(session, await snapshotFor(session, key, { deviceSteps: 8000, windows: once }));
@@ -551,8 +553,12 @@ describe('step coins: a day shaken through most of it goes to a person (D-139, D
     await setConfig('trust', { shadow: false });
     const { session, key } = await attested();
     const res = await post(session, await snapshotFor(session, key, { deviceSteps: 8000, windows: mostly }));
-    // 09:00–09:12 and 09:17–09:22 are out (19 minutes); the rest is held.
+    // 09:00–09:12 and 09:17–09:22 are out (19 minutes); the rest is held —
+    // with paying at once on, as it is here: a day that waits for a person
+    // is not a clean day (D-150).
     expect(res.body.day).toMatchObject({ verified: true, verifiedSteps: 6100 });
+    expect(res.body.coinsCredited).toBe(0);
+    expect(res.body.coinsHeld).toBeGreaterThan(0);
 
     const waiting = await releaseDueHolds(new Date(Date.now() + 73 * 3_600_000));
     expect(waiting).toMatchObject({ released: 0, voided: 0, awaitingReview: 1 });
@@ -572,9 +578,9 @@ describe('step coins: a day shaken through most of it goes to a person (D-139, D
   });
 });
 
-describe('step coins: a flag that arrives after the hold', () => {
+describe('step coins: a flag that arrives after the hold (paying at once off)', () => {
   it('voids the hold when another of the user’s phones turns out to be an emulator, though the day itself stays verified', async () => {
-    await setConfig('coins', { steps: { enabled: true } });
+    await setConfig('coins', { steps: { enabled: true, instant: false } });
     await setConfig('trust', { shadow: false });
     const first = await attested();
     await post(first.session, await snapshotFor(first.session, first.key, { deviceSteps: 9000 }));
@@ -592,7 +598,7 @@ describe('step coins: a flag that arrives after the hold', () => {
   });
 
   it('in shadow mode the same hold is paid, and what would have happened is counted', async () => {
-    await setConfig('coins', { steps: { enabled: true } });
+    await setConfig('coins', { steps: { enabled: true, instant: false } });
     const first = await attested();
     await post(first.session, await snapshotFor(first.session, first.key, { deviceSteps: 9000 }));
     const second = await request(app).post('/v1/devices/register').set(authed(first.session))
@@ -602,6 +608,143 @@ describe('step coins: a flag that arrives after the hold', () => {
 
     const result = await releaseDueHolds(new Date(Date.now() + 8 * 24 * 3_600_000));
     expect(result).toMatchObject({ released: 1, voided: 0, wouldVoid: 1 });
+  });
+});
+
+describe('step coins paid at once (D-150, RULES E15a)', () => {
+  const reversalOf = (userId: string, date: string) =>
+    CoinLedgerModel.findOne({ userId, source: 'refund', referenceType: 'adjustment', referenceId: `reversal:activity_day:${date}` }).lean();
+  /** The books still add up (RULES E3): the balance is its own rows. */
+  async function expectBalancedBooks(userId: string) {
+    const rows = await CoinLedgerModel.find({ userId }, { amountMc: 1 }).lean();
+    const balance = await CoinBalanceModel.findById(userId).lean();
+    expect(balance?.balanceMc).toBe(rows.reduce((total, row) => total + row.amountMc, 0));
+  }
+
+  it('a clean day pays straight into the wallet with each upload, and nothing waits in escrow', async () => {
+    // The seeded challenges a 12,000-step day completes would otherwise fill
+    // the daily ceiling (E8) before the second upload's steps get to it.
+    await setConfig('coins', { steps: { enabled: true }, dailyCap: 10_000 });
+    const { session, key } = await attested();
+    const first = await post(session, await snapshotFor(session, key, { deviceSteps: 12_000 }));
+    expect(first.body).toMatchObject({ coinsHeld: 0, releaseAfter: null });
+    expect(first.body.coinsCredited).toBeCloseTo(11.4, 5);
+
+    const more = await post(session, await snapshotFor(session, key, { deviceSteps: 14_000 }));
+    expect(more.body.coinsCredited).toBeCloseTo(1.9, 5);
+
+    const steps = await CoinLedgerModel.find({ userId: session.userId, source: 'steps' }).lean();
+    expect(steps.reduce((total, row) => total + row.amountMc, 0)).toBe(13_300);
+    expect(steps.every(row => row.holdId === null)).toBe(true);
+    expect(await CoinHoldModel.countDocuments({ userId: session.userId })).toBe(0);
+    expect((await CoinBalanceModel.findById(session.userId).lean())?.pendingMc ?? 0).toBe(0);
+
+    const wallet = await request(app).get('/v1/wallet').set(authed(session));
+    expect(wallet.body).toMatchObject({ pending: 0, pendingReleaseAt: null });
+    expect(wallet.body.balance).toBeGreaterThanOrEqual(13.3);
+    await expectBalancedBooks(session.userId);
+  });
+
+  it('out of shadow mode, a day later found unverified gives its coins back, once', async () => {
+    await setConfig('coins', { steps: { enabled: true } });
+    await setConfig('trust', { shadow: false });
+    const { session, key } = await attested();
+    const date = today();
+    const paid = await post(session, await snapshotFor(session, key, { deviceSteps: 10_000 }));
+    expect(paid.body.coinsCredited).toBeCloseTo(9.5, 5);
+
+    // A later snapshot of the same day comes from an emulator.
+    const bad = await post(session, await snapshotFor(session, key, { deviceSteps: 10_500, emulator: true }));
+    expect(bad.body.day.verified).toBe(false);
+    expect(bad.body).toMatchObject({ coinsCredited: 0, coinsHeld: 0 });
+
+    expect(await reversalOf(session.userId, date)).toMatchObject({ amountMc: -9_500, title: expect.stringContaining('Step coins reversed') });
+    expect((await ActivityDailyModel.findById(`${session.userId}:${date}`).lean())?.clawback)
+      .toMatchObject({ reason: 'day_unverified', owedMc: 9_500, takenMc: 9_500, shortMc: 0 });
+
+    // Scored again, it is not taken twice.
+    await post(session, await snapshotFor(session, key, { deviceSteps: 10_800, emulator: true }));
+    expect(await CoinLedgerModel.countDocuments({ userId: session.userId, source: 'refund' })).toBe(1);
+    await expectBalancedBooks(session.userId);
+
+    // And the history says which day it was about (E17).
+    const history = await request(app).get('/v1/wallet/transactions?source=refund').set(authed(session));
+    expect(history.body.data[0]).toMatchObject({ amount: -9.5, earnedFor: { start: date, end: date } });
+  });
+
+  it('in shadow mode the coins stay where they are, and nothing is stamped', async () => {
+    await setConfig('coins', { steps: { enabled: true } });
+    const { session, key } = await attested();
+    await post(session, await snapshotFor(session, key, { deviceSteps: 10_000 }));
+    await post(session, await snapshotFor(session, key, { deviceSteps: 10_500, emulator: true }));
+    expect(await reversalOf(session.userId, today())).toBeNull();
+    expect((await ActivityDailyModel.findById(`${session.userId}:${today()}`).lean())?.clawback).toBeUndefined();
+    const steps = await CoinLedgerModel.find({ userId: session.userId, source: 'steps' }).lean();
+    expect(steps.reduce((total, row) => total + row.amountMc, 0)).toBe(9_500);
+  });
+
+  it('a hard flag from another phone after the coins were paid takes back what it paid, and the day’s later coins wait in escrow', async () => {
+    await setConfig('coins', { steps: { enabled: true } });
+    await setConfig('trust', { shadow: false });
+    const first = await attested();
+    const date = today();
+    await post(first.session, await snapshotFor(first.session, first.key, { deviceSteps: 9000 }));
+
+    const second = await request(app).post('/v1/devices/register').set(authed(first.session))
+      .send({ installId: `emu-${Date.now()}`, platform: 'android', profile: { model: 'sdk_gphone64', app: { version: '1.0.0', build: '1' } } });
+    const emulator = await attested({ ...first.session, deviceId: second.body.deviceId });
+    const res = await post(emulator.session, await snapshotFor(emulator.session, emulator.key, { deviceSteps: 4000, emulator: true }));
+    expect(res.body.day).toMatchObject({ verified: true, verifiedSteps: 9000 });
+
+    expect(await reversalOf(first.session.userId, date)).toMatchObject({ amountMc: -8_550 });
+    expect((await ActivityDailyModel.findById(`${first.session.userId}:${date}`).lean())?.clawback).toMatchObject({ reason: 'new_flag' });
+
+    // The honest phone walks on: those coins are held, not paid at once.
+    const later = await post(first.session, await snapshotFor(first.session, first.key, { deviceSteps: 11_000 }));
+    expect(later.body.coinsCredited).toBe(0);
+    expect(later.body.coinsHeld).toBeCloseTo(1.9, 5);
+    await expectBalancedBooks(first.session.userId);
+  });
+
+  it('coins already spent are not taken twice over: the balance gives what it has, and the rest is recorded as short', async () => {
+    await setConfig('coins', { steps: { enabled: true } });
+    await setConfig('trust', { shadow: false });
+    const { session, key } = await attested();
+    const date = today();
+    await post(session, await snapshotFor(session, key, { deviceSteps: 10_000 }));
+    const before = (await CoinBalanceModel.findById(session.userId).lean())!.balanceMc;
+    await debit({ userId: session.userId, source: 'purchase', referenceType: 'order', referenceId: 'ord_spent', amount: (before - 2_000) / 1000, title: 'Bottle' });
+
+    await post(session, await snapshotFor(session, key, { deviceSteps: 10_500, emulator: true }));
+    expect(await reversalOf(session.userId, date)).toMatchObject({ amountMc: -2_000 });
+    expect((await ActivityDailyModel.findById(`${session.userId}:${date}`).lean())?.clawback)
+      .toMatchObject({ owedMc: 9_500, takenMc: 2_000, shortMc: 7_500 });
+    expect((await CoinBalanceModel.findById(session.userId).lean())?.balanceMc).toBe(0);
+    await expectBalancedBooks(session.userId);
+  });
+
+  it('a row is answerable for the hold window it would have waited, and no longer', async () => {
+    await setConfig('coins', { steps: { enabled: true } });
+    await setConfig('trust', { shadow: false });
+    const { session, key } = await attested();
+    const date = today();
+    await post(session, await snapshotFor(session, key, { deviceSteps: 10_000 }));
+    await ActivityDailyModel.updateOne({ _id: `${session.userId}:${date}` }, { $set: { verified: false } });
+
+    const lapsed = await settleInstantStepCredits(session.userId, date, { now: new Date(Date.now() + 73 * 3_600_000) });
+    expect(lapsed.outcome).toBe('none');
+    const inside = await settleInstantStepCredits(session.userId, date, { now: new Date(Date.now() + 71 * 3_600_000) });
+    expect(inside).toMatchObject({ outcome: 'clawed_back', reason: 'day_unverified', owed: 9.5, taken: 9.5, short: 0 });
+  });
+
+  it('a watch tier out of shadow mode is still held for its own window', async () => {
+    await setConfig('trust', { shadow: false });
+    const session = await signUpAndRegister();
+    const result = await creditStepsForDay(session.userId, today(), 10_000, 'watch');
+    expect(result.status).toBe('held');
+    expect(result.releaseAfter!.getTime()).toBeGreaterThan(Date.now() + 167 * 3_600_000);
+    const trusted = await creditStepsForDay(session.userId, addDays(today(), -1), 10_000, 'trusted');
+    expect(trusted.status).toBe('credited');
   });
 });
 
@@ -750,7 +893,12 @@ describe('the dev step route is unaffected', () => {
     const session = await signUpAndRegister();
     const res = await request(app).post('/v1/dev/steps').set(authed(session)).send({ steps: 1000 });
     expect(res.status).toBe(200);
-    expect(res.body.result.status).toBe('held');
+    // A day with no flags is a clean day: paid at once (D-150).
+    expect(res.body.result.status).toBe('credited');
+
+    await setConfig('coins', { steps: { instant: false } });
+    const held = await request(app).post('/v1/dev/steps').set(authed(session)).send({ steps: 2000 });
+    expect(held.body.result.status).toBe('held');
   });
 });
 

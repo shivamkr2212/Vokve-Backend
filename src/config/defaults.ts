@@ -30,8 +30,17 @@ export const CONFIG_DEFAULTS = {
      * `enabled` is what lets a scored day mint at all: off through Phase 2,
      * while steps are ingested and scored in shadow mode (D-05) — the rollup
      * then records the day and holds nothing.
+     *
+     * `instant` (D-150, RULES E15a): a day that passes its checks pays into
+     * the wallet with the upload that walked it, the way Sweatcoin pays,
+     * instead of waiting out the tier's `trust.holdHours` in escrow. What the
+     * wait used to catch is still caught: for those same hours a day that is
+     * later found wanting has its coins taken back (`clawbackStepDay`). A
+     * day waiting for a person (`motion_shaken`), a `watch` or `restricted`
+     * tier, and a day already taken back are still held. Off puts every step
+     * coin back in escrow, as before.
      */
-    steps: { enabled: false, unitSteps: 100, coinsPerUnit: 0.095 },
+    steps: { enabled: false, unitSteps: 100, coinsPerUnit: 0.095, instant: true },
     /**
      * Whether unlocking a badge pays its `rewardCoins` (RULES C7). Off like
      * step coins are, and for the same reason: the amounts in

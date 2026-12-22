@@ -101,6 +101,8 @@ describe('economy: ledger, daily cap, escrow', () => {
   });
 
   it('steps pay 0.095 per 100 into escrow and the wallet shows pending, earnedToday and remainingToday', async () => {
+    // Escrow is the path when paying at once is off (D-150).
+    await setCoinConfig({ steps: { instant: false } });
     const session = await signUpAndRegister();
     const first = await request(app).post('/v1/dev/steps').set(authed(session)).send({ steps: 20_000 });
     expect(first.status).toBe(200);
