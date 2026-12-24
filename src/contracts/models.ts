@@ -865,6 +865,12 @@ export const shopItemSchema = z.object({
    * none is filled in; any one of them may be null on its own.
    */
   manufacturerInfo: shopManufacturerInfoSchema.nullable().default(null),
+  /**
+   * The link Share sends (RULES WB4, D-151): `⚙ web.productUrlBase/{id}`, the
+   * website's product page, opened in the app on a phone that has it. Only
+   * on the product page's own read, never on a shelf.
+   */
+  shareUrl: z.string().nullable().optional(),
 });
 export type ShopItem = z.infer<typeof shopItemSchema>;
 

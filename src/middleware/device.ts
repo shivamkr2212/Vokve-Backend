@@ -2,6 +2,7 @@ import type { RequestHandler } from 'express';
 import { Errors } from '../lib/errors.js';
 import { DeviceModel } from '../modules/devices/models.js';
 import { getKV } from '../db/redis.js';
+import { webSessionLive } from '../modules/web/sessions.service.js';
 
 /**
  * The mark that this member's device was checked against the database a
@@ -33,6 +34,12 @@ const HEARTBEAT_SECONDS = 300;
  */
 export const requireDevice: RequestHandler = async (req, _res, next) => {
   const { userId, deviceId } = req.ctx;
+  // A website session stands in for the device (RULES WB1): it must be open,
+  // and a closed one is a 401 — the website signs the member out — rather
+  // than the "register this device" a phone would be told.
+  if (req.ctx.channel === 'web' && userId && req.ctx.webSessionId) {
+    return (await webSessionLive(req.ctx.webSessionId, userId)) ? next() : next(Errors.unauthorized());
+  }
   if (!deviceId || !userId) return next(Errors.deviceNotRegistered());
 
   const checkedKey = heartbeatKey(deviceId, userId);

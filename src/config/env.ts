@@ -322,6 +322,18 @@ const envSchema = z.object({
   FACEBOOK_APP_SECRET: unsetWhenBlank(z.string().min(16)),
 
   /**
+   * The website's own sign-in buttons (RULES WB1, D-151). Each defaults to
+   * what the app already uses: the first client of `GOOGLE_WEB_CLIENT_ID`
+   * (which must also list this one), the Services ID in `APPLE_CLIENT_IDS`,
+   * and the same Facebook App ID. The Apple return URL is the page the
+   * popup answers to — it must be registered on the Services ID with the
+   * website's domain.
+   */
+  WEB_GOOGLE_CLIENT_ID: unsetWhenBlank(z.string().min(1)),
+  WEB_APPLE_SERVICES_ID: unsetWhenBlank(z.string().min(1)),
+  WEB_APPLE_REDIRECT_URI: unsetWhenBlank(z.string().url()),
+
+  /**
    * Who collects the money side of an order. `mock` captures every payment
    * at once (dev and test); `razorpay` creates a gateway order and verifies
    * the checkout signature, and needs both keys. Refused in production

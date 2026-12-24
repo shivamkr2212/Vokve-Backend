@@ -44,6 +44,8 @@ import { nutritionRouter } from './modules/nutrition/routes.js';
 import { platformRouter } from './modules/platform/routes.js';
 import { adminSiteRouter } from './modules/site/admin.routes.js';
 import { siteRouter } from './modules/site/routes.js';
+import { webRouter } from './modules/web/routes.js';
+import { siteVisitor } from './lib/siteKey.js';
 import { socialRouter } from './modules/social/routes.js';
 import { streakRouter } from './modules/streak/routes.js';
 import { telemetryRouter } from './modules/telemetry/routes.js';
@@ -164,6 +166,9 @@ export function createApp() {
   // Ahead of the body parsers, so a request they refuse (bad JSON, too
   // large) still gets an id and still shows up in the log.
   app.use(requestContext);
+  // A request the website makes for a visitor is counted against that
+  // visitor (RULES WB1) — before any rate limit reads `req.ip`.
+  app.use(siteVisitor);
   if (!isTest) app.use(requestLogger());
   // A profile photo is the one body bigger than an API call: it gets its own
   // parser, mounted first, so raising its ceiling does not raise everyone's.
@@ -270,6 +275,7 @@ app.get("/", (req, res) => {
   const v1 = express.Router();
   v1.use(platformRouter);
   v1.use(siteRouter);
+  v1.use(webRouter);
   v1.use(aboutRouter);
   v1.use(authRouter);
   v1.use(devicesRouter);

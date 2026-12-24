@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { orderFilterSchema, paymentMethodSchema, purchaseLineSchema, shopCategorySchema, shopSortSchema } from '../../contracts/index.js';
+import { getConfig } from '../../config/remote.js';
 import { requireAuth } from '../../middleware/auth.js';
 import { requireDevice } from '../../middleware/device.js';
 import { idempotent } from '../../middleware/idempotency.js';
@@ -88,7 +89,10 @@ commerceRouter.get('/shop/config', async (_req, res) => {
 });
 
 commerceRouter.get('/shop/items/:id', async (req, res) => {
-  res.json(await itemForApp(req.params.id as string));
+  const [item, config] = await Promise.all([itemForApp(req.params.id as string), getConfig()]);
+  // The link the app's Share button sends (RULES WB4): the website's
+  // product page, which a phone with the app opens in the app instead.
+  res.json({ ...item, shareUrl: `${config.web.productUrlBase.replace(/\/+$/, '')}/${encodeURIComponent(item.id)}` });
 });
 
 /**

@@ -1243,6 +1243,29 @@ export const CONFIG_DEFAULTS = {
   },
   locale: { country: 'IN', timezone: 'Asia/Kolkata' },
   /**
+   * The member area of the website (RULES WB1–WB4, D-151): signing in on
+   * vokve.com and seeing the account there, shopping with the same coins,
+   * and the links a product is shared by.
+   */
+  web: {
+    /** Off: the website's sign-in says it is closed; sessions already open end at their next refresh. */
+    enabled: true,
+    /** The longest a website session lasts, however active (a refresh never takes it past this). */
+    sessionDays: 30,
+    /** A session nobody has used for this long ends at its next refresh. */
+    idleDays: 7,
+    /** Browsers one account may be signed in on at once; the oldest is signed out to make room. */
+    maxSessions: 5,
+    /** Tell the member, on their phone and in the feed, each time a browser signs in. */
+    newSignInAlert: true,
+    /**
+     * Where a shared product link points — `{base}/{itemId}`. The website's
+     * `/p/:id` answers it, and a phone with the app opens the product in the
+     * app instead (Android App Links, iOS Universal Links).
+     */
+    productUrlBase: 'https://vokve.com/p',
+  },
+  /**
    * What the phones tell us about themselves (RULES P17). The trail's own
    * retention is the TTL on `events`; these are the limits on the two
    * operational feeds.

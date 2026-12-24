@@ -10,6 +10,13 @@ export interface AccessClaims {
    * as JWT keeps times. Carried unchanged through refreshes (RULES O22).
    */
   auth?: number;
+  /**
+   * `web` for a session the website holds (RULES WB1), with the web
+   * session's id in `sid`. Left out for the app, so every token minted
+   * before the website existed reads as the app's.
+   */
+  ch?: 'web';
+  sid?: string;
 }
 
 /** What a verified access token says, plus when it was signed (seconds, as JWT keeps it). */
@@ -18,6 +25,9 @@ export interface VerifiedAccess {
   tier: string;
   iat: number | null;
   auth: number | null;
+  channel: 'app' | 'web';
+  /** The web session, for a `web` token; null for the app's. */
+  sid: string | null;
 }
 
 export function signAccessToken(claims: AccessClaims): { token: string; expiresAt: number } {
@@ -67,11 +77,19 @@ export function verifyAccessToken(token: string): VerifiedAccess | null {
     // claim, read below as `normal`, which handed a restricted account ten
     // minutes of an unrestricted one each time it passed its own OTP.
     if ((payload as Record<string, unknown>).kind !== undefined) return null;
+    const claims = payload as Record<string, unknown>;
+    // A web token without its session is not a web token anybody minted:
+    // refused, rather than read as the app's wider one.
+    const web = claims.ch === 'web';
+    if (web && (typeof claims.sid !== 'string' || !claims.sid.startsWith('web_'))) return null;
+    if (!web && claims.ch !== undefined) return null;
     return {
       sub: payload.sub,
-      tier: String((payload as Record<string, unknown>).tier ?? 'normal'),
+      tier: String(claims.tier ?? 'normal'),
       iat: typeof payload.iat === 'number' ? payload.iat : null,
-      auth: typeof (payload as Record<string, unknown>).auth === 'number' ? ((payload as Record<string, unknown>).auth as number) : null,
+      auth: typeof claims.auth === 'number' ? (claims.auth as number) : null,
+      channel: web ? 'web' : 'app',
+      sid: web ? (claims.sid as string) : null,
     };
   } catch {
     return null;

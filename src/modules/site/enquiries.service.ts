@@ -1,12 +1,11 @@
-import { timingSafeEqual } from 'node:crypto';
 import type { Request } from 'express';
 import { z } from 'zod';
 import { getConfig } from '../../config/remote.js';
-import { env } from '../../config/env.js';
 import { SITE_ENQUIRY_STATUSES, type SiteEnquiryBody } from '../../contracts/site.js';
 import { getKV } from '../../db/redis.js';
 import { ApiError, Errors } from '../../lib/errors.js';
 import { newId } from '../../lib/ids.js';
+import { claimedVisitorIp, isSiteRequest } from '../../lib/siteKey.js';
 import { logger } from '../../lib/logger.js';
 import { isEmailConfigured, sendEnquiryReply } from '../../lib/mail.js';
 import { alertMailFailure, warnIfNearMailLimit } from '../../lib/mailHealth.js';
@@ -36,14 +35,8 @@ import { SiteEnquiryModel } from './models.js';
  * own address.
  */
 export function visitorIp(req: Request): string {
-  const secret = env.SITE_REVALIDATE_SECRET;
-  const given = req.get('x-vokve-site-key');
-  const claimed = req.get('x-vokve-visitor-ip')?.trim();
-  if (secret && given && claimed && /^[0-9a-fA-F:.]{3,45}$/.test(claimed)) {
-    const a = Buffer.from(given);
-    const b = Buffer.from(secret);
-    if (a.length === b.length && timingSafeEqual(a, b)) return claimed;
-  }
+  const claimed = claimedVisitorIp(req);
+  if (claimed && isSiteRequest(req)) return claimed;
   return req.ip ?? 'unknown';
 }
 

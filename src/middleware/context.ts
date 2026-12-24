@@ -10,6 +10,16 @@ export interface RequestContext {
   /** When its session was last proved — signed in, or a code passed (RULES O22). */
   authenticatedAt?: Date;
   deviceId?: string;
+  /**
+   * `web` for a session the website holds (RULES WB1): its `deviceId` is
+   * then the web session's id, and only the routes in `modules/web/access.ts`
+   * answer it. Unset — the app — everywhere else.
+   */
+  channel?: 'app' | 'web';
+  /** The web session this request belongs to, for a `web` channel. */
+  webSessionId?: string;
+  /** The request came from the website's own server, proved by its key (RULES WB1). */
+  fromSite?: boolean;
   platform?: 'ios' | 'android';
   appVersion?: string;
   build?: string;

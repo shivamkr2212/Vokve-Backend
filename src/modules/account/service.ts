@@ -61,6 +61,7 @@ import { streakFigures } from '../streak/service.js';
 import { WorkoutModel } from '../training/models.js';
 import { AccountPrivacyModel, MediaModel, MemberBlockModel, SupportFaqModel, SupportGuideSectionModel, SupportTicketModel } from './models.js';
 import { toUser } from '../identity/serialize.js';
+import { endAllWebSessions } from '../web/sessions.service.js';
 
 // ─── Level and tiers (RULES P4) ────────────────────────────────────────────
 
@@ -430,6 +431,9 @@ export async function changePassword(
     { userId, revokedAt: null, ...(meta.deviceId ? { deviceId: { $ne: meta.deviceId } } : {}) },
     { $set: { revokedAt: new Date(), revokedReason: 'password_changed' } },
   );
+  // Every browser too: a changed password is how a member throws out
+  // whoever else had it (RULES WB1).
+  await endAllWebSessions(userId, 'password_changed');
   await AuditLogModel.create({ actorType: 'user', actorId: userId, deviceId: meta.deviceId, action: 'user.password_changed', subjectType: 'user', subjectId: userId, after: { revokedSessions: revoked.modifiedCount } });
   return { ok: true, signedOutSessions: revoked.modifiedCount };
 }
@@ -449,6 +453,7 @@ export async function listSessions(userId: string, currentDeviceId?: string): Pr
 export async function signOutOtherSessions(userId: string, currentDeviceId?: string): Promise<{ signedOut: number }> {
   const filter = { userId, revokedAt: null, ...(currentDeviceId ? { deviceId: { $ne: currentDeviceId } } : {}) };
   const revoked = await RefreshTokenModel.updateMany(filter, { $set: { revokedAt: new Date(), revokedReason: 'signed_out_elsewhere' } });
+  await endAllWebSessions(userId, 'signed_out_elsewhere', currentDeviceId);
   await DeviceModel.updateMany(
     { userId, revokedAt: null, ...(currentDeviceId ? { _id: { $ne: currentDeviceId } } : {}) },
     { $set: { revokedAt: new Date(), 'push.token': null } },
@@ -685,6 +690,7 @@ export async function purgeAccount(userId: string): Promise<void> {
     UserSettingsModel.deleteOne({ _id: userId }),
     NotificationPreferencesModel.deleteOne({ _id: userId }),
     RefreshTokenModel.updateMany({ userId, revokedAt: null }, { $set: { revokedAt: new Date(), revokedReason: 'account_deleted' } }),
+    endAllWebSessions(userId, 'account_deleted'),
     DeviceModel.updateMany({ userId }, { $set: { revokedAt: new Date(), 'push.token': null } }),
     // Orders still on their way are stopped; the ledger keeps what was spent.
     OrderModel.updateMany({ userId, status: { $in: ['pending_payment', 'placed', 'confirmed'] } }, { $set: { status: 'cancelled' } }),

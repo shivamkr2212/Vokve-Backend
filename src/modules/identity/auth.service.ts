@@ -21,6 +21,7 @@ import { claimUnprovenAccount } from './claim.service.js';
 import { toUser } from './serialize.js';
 import { identityFromLinkToken, maskEmail, PROVIDER_FIELD, PROVIDER_LABEL, PROVIDER_NAME, PROVIDER_PROVES_EMAIL, signInWaysOf, type ProviderIdentity, type SignInWay } from './linking.service.js';
 import { applyCodeAtSignUp, findCode } from '../social/service.js';
+import { assertWebSessionRefreshable, endAllWebSessions, endWebSession, isWebSessionId, openWebSession } from '../web/sessions.service.js';
 
 // ─── Request shapes (mirror src/types/forms.ts on the client) ───────────────
 
@@ -59,7 +60,16 @@ export const resetPasswordBody = z.object({ verificationId: z.string().min(1), c
 /** How a session began (RULES O17). In-session codes inherit the session's own. */
 export type SessionMethod = 'password' | 'otp' | 'google' | 'apple' | 'facebook';
 
-interface Meta { deviceId?: string; ip?: string; appVersion?: string; platform?: string; otaUpdate?: string; method?: SessionMethod }
+interface Meta {
+  deviceId?: string; ip?: string; appVersion?: string; platform?: string; otaUpdate?: string; method?: SessionMethod;
+  /**
+   * `web` when the website's server signs a member in (RULES WB1): the
+   * session is a web session — its own row, its own narrower token — and
+   * never a phone's. Set only by `modules/web/routes.ts`, behind the site key.
+   */
+  channel?: 'web';
+  web?: { userAgent: string | null; sessionId?: string | null };
+}
 
 // ─── Sign-up → phone OTP → (account) → email OTP ───────────────────────────
 
@@ -703,6 +713,7 @@ export async function resetPassword(verificationId: string, code: string, passwo
   user.passwordHash = await bcrypt.hash(password, 12);
   await user.save();
   await RefreshTokenModel.updateMany({ userId: user._id, revokedAt: null }, { $set: { revokedAt: new Date(), revokedReason: 'password_reset' } });
+  await endAllWebSessions(user._id, 'password_reset');
   return { ok: true };
 }
 
@@ -712,14 +723,30 @@ export async function issueSession(user: UserDoc, meta: Meta): Promise<AuthRespo
   // Every caller has just been proved — a sign-in, or a code passed inside
   // the session — so this is the moment the session was proved (O22).
   const authAt = new Date();
-  const access = signAccessToken({ sub: user._id, tier: user.trust?.tier ?? 'normal', auth: Math.floor(authAt.getTime() / 1000) });
+  // The website's session is its own row, and its id stands where a
+  // phone's device id would — on the refresh token, and in the access
+  // token, which says it is the website's (RULES WB1).
+  let deviceId = meta.deviceId;
+  let web: { ch: 'web'; sid: string } | null = null;
+  if (meta.channel === 'web') {
+    const session = await openWebSession({
+      userId: user._id,
+      method: meta.method ?? null,
+      userAgent: meta.web?.userAgent ?? null,
+      ip: meta.ip ?? null,
+      sessionId: meta.web?.sessionId ?? null,
+    });
+    deviceId = session.id;
+    web = { ch: 'web', sid: session.id };
+  }
+  const access = signAccessToken({ sub: user._id, tier: user.trust?.tier ?? 'normal', auth: Math.floor(authAt.getTime() / 1000), ...(web ?? {}) });
   const refresh = newRefreshToken();
   // A code passed inside a session (a step-up, a contact change) issues a
   // fresh row for the same phone: it is the same session, begun the same way.
-  const method = meta.method ?? (await sessionMethodOn(user._id, meta.deviceId));
+  const method = meta.method ?? (await sessionMethodOn(user._id, deviceId));
   await RefreshTokenModel.create({
     userId: user._id,
-    deviceId: meta.deviceId ?? null,
+    deviceId: deviceId ?? null,
     tokenHash: refresh.hash,
     expiresAt: new Date(Date.now() + env.REFRESH_TOKEN_TTL_DAYS * 86_400_000),
     method,
@@ -763,6 +790,8 @@ async function endSessionOnReuse(
     { userId: row.userId, deviceId: row.deviceId ?? null, revokedAt: null },
     { $set: { revokedAt: new Date(), revokedReason: 'reuse' } },
   );
+  // A browser's session ends whole: its row too, so its access token stops now (RULES WB1).
+  if (isWebSessionId(row.deviceId)) await endWebSession(row.userId, row.deviceId, 'reuse');
   if (ended.modifiedCount > 0) {
     await AuditLogModel.create({ actorType: 'system', action: 'session.refresh_reuse', subjectType: 'user', subjectId: row.userId, deviceId: meta.deviceId, before: { boundTo: row.deviceId ?? null, tokens: ended.modifiedCount } });
   }
@@ -806,6 +835,11 @@ export async function refreshSession(refreshToken: string, meta: Meta) {
     throw Errors.unauthorized(countingAfter(reason));
   };
   if (!row) return refuse(null);
+  // A website session is refreshed by the website alone, and the website
+  // refreshes nothing else (RULES WB1): a phone's token sent from the site,
+  // or a browser's sent from anywhere but, is not a session here.
+  const webRow = isWebSessionId(row.deviceId);
+  if (webRow !== (meta.channel === 'web')) throw Errors.unauthorized();
   if (row.expiresAt < new Date()) return refuse('expired', `Not opened for over ${env.REFRESH_TOKEN_TTL_DAYS} days`);
   if (row.revokedAt) {
     if (row.revokedReason === 'replaced') await endSessionOnReuse(row, meta, hash);
@@ -858,6 +892,8 @@ export async function refreshSession(refreshToken: string, meta: Meta) {
   }
   const user = await UserModel.findById(row.userId);
   if (!user || user.deletedAt) return refuse('account_deleted');
+  // Open, inside its hard end, used lately (⚙ `web.*`); ended here if not.
+  if (webRow) await assertWebSessionRefreshable(row.deviceId!, user._id);
 
   // A refresh proves nothing new: the session keeps the time it was last
   // proved, so a token that is merely kept alive never reads as a fresh
@@ -866,6 +902,7 @@ export async function refreshSession(refreshToken: string, meta: Meta) {
   const access = signAccessToken({
     sub: user._id, tier: user.trust?.tier ?? 'normal',
     ...(authAt ? { auth: Math.floor(authAt.getTime() / 1000) } : {}),
+    ...(webRow ? { ch: 'web' as const, sid: row.deviceId! } : {}),
   });
   const next = newRefreshToken();
   const created = await RefreshTokenModel.create({
