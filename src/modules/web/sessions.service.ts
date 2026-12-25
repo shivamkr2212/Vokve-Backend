@@ -1,5 +1,6 @@
 import { getConfig } from '../../config/remote.js';
 import { getKV } from '../../db/redis.js';
+import { checked } from '../../lib/kvSafe.js';
 import { Errors } from '../../lib/errors.js';
 import { newId } from '../../lib/ids.js';
 import { logger } from '../../lib/logger.js';
@@ -122,8 +123,7 @@ export async function openWebSession(input: WebSignIn): Promise<{ id: string; ex
  * refused at once.
  */
 export async function webSessionLive(sid: string, userId: string): Promise<boolean> {
-  const kv = getKV();
-  if (await kv.has(liveKey(sid, userId))) return true;
+  if (await checked.has(liveKey(sid, userId))) return true;
   const now = new Date();
   const row = await WebSessionModel.findOneAndUpdate(
     { _id: sid, userId, revokedAt: null, expiresAt: { $gt: now } },
@@ -131,7 +131,7 @@ export async function webSessionLive(sid: string, userId: string): Promise<boole
     { projection: { _id: 1 } },
   ).lean();
   if (!row) return false;
-  await kv.setIfAbsent(liveKey(sid, userId), LIVE_SECONDS);
+  await checked.set(liveKey(sid, userId), LIVE_SECONDS);
   return true;
 }
 

@@ -127,6 +127,8 @@ function s3(): S3Client {
   if (client) return client;
   client = new S3Client({
     region: env.AWS_REGION!,
+    // The SDK's own default is to wait for ever.
+    requestHandler: { connectionTimeout: 5_000, requestTimeout: 15_000 },
     credentials: {
       accessKeyId: env.AWS_ACCESS_KEY_ID!,
       secretAccessKey: env.AWS_SECRET_ACCESS_KEY!,

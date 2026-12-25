@@ -159,7 +159,7 @@ webRouter.delete('/web/sessions/:id', requireAuth, async (req, res) => {
  * it, nothing about stock levels, shelves or the member who shared it.
  * Public, cached, and open in maintenance like the rest of `/site/*`.
  */
-const publicProducts = new Memo<unknown>('site-product', 60_000, 500);
+const publicProducts = new Memo<unknown>('site-product', 60_000, 500, { shared: true });
 
 webRouter.get('/site/products/:id', rateLimit({ name: 'site-product-ip', max: 300, windowSeconds: 600, by: 'ip' }), async (req, res) => {
   const id = String(req.params.id);

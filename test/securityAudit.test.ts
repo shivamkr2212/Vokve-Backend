@@ -268,7 +268,7 @@ describe('H-1: an account made with an address nobody proved', () => {
     const signIn = await request(app).post('/v1/auth/google').set(baseHeaders).send({ idToken: 'g' });
     expect(signIn.body.user.id).toBe(session.userId);
     const row = await UserModel.findById(session.userId).lean();
-    expect(row?.passwordHash.startsWith('$2')).toBe(true);
+    expect(row?.passwordHash.startsWith('$argon2id$')).toBe(true);
     expect(row?.phone).toBe(session.phone);
     expect((await request(app).post('/v1/auth/refresh').set({ ...baseHeaders, 'x-vokve-device-id': session.deviceId }).send({ refreshToken: session.refreshToken })).status).toBe(200);
   });

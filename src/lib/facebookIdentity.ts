@@ -1,6 +1,7 @@
 import crypto, { createPublicKey, type JsonWebKey, type KeyObject } from 'node:crypto';
 import jwt from 'jsonwebtoken';
 import { env } from '../config/env.js';
+import { Breaker, serverFailed } from './breaker.js';
 import { ApiError } from './errors.js';
 import { logger } from './logger.js';
 import { spendIdentityToken } from './idTokenReplay.js';
@@ -75,6 +76,9 @@ export async function verifyFacebookProof(proof: FacebookProof): Promise<Faceboo
     : verifyFacebookLimitedToken(proof.authenticationToken, proof.nonce);
 }
 
+/** Sign-ins stop waiting on Facebook while it is down (RULES D13). */
+const facebook = new Breaker('facebook');
+
 /** Tests replace the network; everything else is the real verifier. */
 let fetcher: typeof fetch = (...args) => fetch(...args);
 export function setFacebookFetch(next: typeof fetch | null): void {
@@ -131,7 +135,7 @@ async function graph(path: string, query: Record<string, string>, label: 'debug'
   const url = `${GRAPH}${path}?${new URLSearchParams(query).toString()}`;
   let response: Response;
   try {
-    response = await fetcher(url, { signal: AbortSignal.timeout(5000) });
+    response = await facebook.run(() => fetcher(url, { signal: AbortSignal.timeout(5000) }), serverFailed);
   } catch (error) {
     logger.warn({ call: label, err: (error as Error)?.name }, 'auth.facebook_unreachable');
     throw unreachable();

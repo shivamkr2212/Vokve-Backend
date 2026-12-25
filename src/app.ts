@@ -1,14 +1,17 @@
+import compression from 'compression';
 import cors from 'cors';
 import express, { type Request, type RequestHandler, type Response } from 'express';
 import helmet from 'helmet';
 import { pinoHttp } from 'pino-http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import zlib from 'node:zlib';
 import { env, isTest } from './config/env.js';
 import { logger } from './lib/logger.js';
+import { measureLatency } from './lib/latency.js';
 import { clearMemos } from './lib/memo.js';
 import { verifyAppleNotification } from './lib/appleIdentity.js';
 import { Errors } from './lib/errors.js';
-import { requireAuth } from './middleware/auth.js';
+import { requireAuthBeforeBody } from './middleware/auth.js';
 import { errorHandler } from './middleware/errorHandler.js';
 import { rateLimit } from './middleware/rateLimit.js';
 import { handleAppleNotification } from './modules/identity/appleNotifications.service.js';
@@ -158,6 +161,10 @@ export function createApp() {
   app.disable('x-powered-by');
 
   app.use(helmet());
+  // Brotli where the client takes it, gzip where it does not (RULES X11).
+  // Nothing in front of this process compresses JSON. Quality 4 is the usual
+  // one for answers made on the spot; pictures are left as they are.
+  app.use(compression({ threshold: 1024, brotli: { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 } } }));
   // Avatars are public images (RULES P10) that any page may draw — the
   // panel's service worker fetches them with CORS to cache them. Nothing
   // private is served under /v1/media, and no credentials are honoured.
@@ -170,6 +177,7 @@ export function createApp() {
   // visitor (RULES WB1) — before any rate limit reads `req.ip`.
   app.use(siteVisitor);
   if (!isTest) app.use(requestLogger());
+  app.use(measureLatency);
   // A profile photo is the one body bigger than an API call: it gets its own
   // parser, mounted first, so raising its ceiling does not raise everyone's.
   // body-parser marks a request it has read, so the general parser below
@@ -179,16 +187,16 @@ export function createApp() {
   // megabytes of JSON is the expensive part of these routes, and it used to
   // be done for anybody who asked, before the route's own `requireAuth`
   // turned them away. The signature check is microseconds (RULES Z3).
-  app.use('/v1/me/avatar', requireAuth, express.json({ limit: '3mb' }));
+  app.use('/v1/me/avatar', requireAuthBeforeBody, express.json({ limit: '3mb' }));
   // A signed step snapshot carries a day's minutes, motion windows and raw
   // Health Connect records inside its signature — a watch that writes a
   // record a minute fills a few megabytes. The ceiling stays under what one
   // stored snapshot document can hold.
-  app.use('/v1/activity/ingest', requireAuth, express.json({ limit: '12mb' }));
+  app.use('/v1/activity/ingest', requireAuthBeforeBody, express.json({ limit: '12mb' }));
   // A review photo (D-130) is sent the way an avatar is, base64, up to ⚙
   // `productPage.reviewPhotoMaxKb` (5 MB at most) — a third more once
   // encoded. The route itself still holds it to the configured size.
-  app.use(/^\/v1\/shop\/items\/[^/]+\/reviews\/photos\/?$/, requireAuth, express.json({ limit: '8mb' }));
+  app.use(/^\/v1\/shop\/items\/[^/]+\/reviews\/photos\/?$/, requireAuthBeforeBody, express.json({ limit: '8mb' }));
   app.use(express.json({ limit: '1mb' }));
 
 app.get("/", (req, res) => {

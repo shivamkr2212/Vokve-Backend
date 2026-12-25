@@ -1,7 +1,7 @@
 import type { RequestHandler } from 'express';
 import { Errors } from '../lib/errors.js';
 import { DeviceModel } from '../modules/devices/models.js';
-import { getKV } from '../db/redis.js';
+import { checked } from '../lib/kvSafe.js';
 import { webSessionLive } from '../modules/web/sessions.service.js';
 
 /**
@@ -43,7 +43,7 @@ export const requireDevice: RequestHandler = async (req, _res, next) => {
   if (!deviceId || !userId) return next(Errors.deviceNotRegistered());
 
   const checkedKey = heartbeatKey(deviceId, userId);
-  if (await getKV().has(checkedKey)) return next();
+  if (await checked.has(checkedKey)) return next();
 
   const device = await DeviceModel.findOneAndUpdate(
     { _id: deviceId, userId, revokedAt: null },
@@ -63,6 +63,6 @@ export const requireDevice: RequestHandler = async (req, _res, next) => {
   ).lean();
 
   if (!device) return next(Errors.deviceNotRegistered());
-  await getKV().setIfAbsent(checkedKey, HEARTBEAT_SECONDS);
+  await checked.set(checkedKey, HEARTBEAT_SECONDS);
   next();
 };

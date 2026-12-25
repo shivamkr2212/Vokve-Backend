@@ -1,6 +1,6 @@
 import type { RequestHandler } from 'express';
-import { getKV } from '../db/redis.js';
 import { Errors } from '../lib/errors.js';
+import { countAttempt } from '../lib/kvSafe.js';
 
 interface Limit {
   /** Name for the key space, e.g. "otp-send". */
@@ -20,7 +20,7 @@ export function rateLimit(limit: Limit): RequestHandler {
     else subject = limit.by(req);
     if (!subject) return next();
 
-    const count = await getKV().incrWithTtl(`rl:${limit.name}:${subject}`, limit.windowSeconds);
+    const count = await countAttempt(`rl:${limit.name}:${subject}`, limit.windowSeconds);
     if (count > limit.max) return next(Errors.rateLimited(limit.windowSeconds));
     next();
   };

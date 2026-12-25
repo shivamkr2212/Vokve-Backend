@@ -5,7 +5,6 @@ import { invalidateConfig } from '../src/config/remote.js';
 import { CoinBalanceModel, CoinLedgerModel } from '../src/modules/economy/models.js';
 import { credit, debit, hold, release } from '../src/modules/economy/service.js';
 import { expireIdleWallets, stampStepSync } from '../src/modules/economy/wallet.service.js';
-import { runDailyJobs } from '../src/jobs/scheduler.js';
 import { app, authed, signUpAndRegister, type Session } from './helpers.js';
 
 const DAY = '2026-09-14';
@@ -266,7 +265,7 @@ describe('economy: idle expiry, the never-synced fallback (RULES E9–E11)', () 
     expect(revived.body.expiresAt).not.toBeNull();
   });
 
-  it('the sweep can be moved forward in time from the dev route, and the daily runner claims each day once', async () => {
+  it('the sweep can be moved forward in time from the dev route, and the nightly run takes only idle wallets', async () => {
     const session = await signUpAndRegister();
     await credit({ userId: session.userId, source: 'workout', referenceType: 'workout', referenceId: 'w1', amount: 50, title: 'Push Day', localDay: DAY });
 
@@ -280,17 +279,16 @@ describe('economy: idle expiry, the never-synced fallback (RULES E9–E11)', () 
     const future = await request(app).post('/v1/dev/jobs/coin-expiry').set(authed(session)).send({ now: later });
     expect(future.body).toMatchObject({ expired: 1, coins: 50 });
 
-    // The runner claims the day: a second call in the same day is a no-op.
+    // The scheduled job's own call, on the real clock.
     const other = await signUpAndRegister();
     await credit({ userId: other.userId, source: 'workout', referenceType: 'workout', referenceId: 'w1', amount: 70, title: 'Push Day', localDay: DAY });
     await CoinBalanceModel.updateOne({ _id: other.userId }, { $set: { lastCreditAt: new Date(Date.now() - 100 * DAYS) } });
-    const runDay = new Date('2030-01-01T00:00:00Z');
-    await runDailyJobs(runDay);
+    await expireIdleWallets();
     expect((await CoinBalanceModel.findById(other.userId).lean())?.balanceMc).toBe(0);
+    // Earned again since: no longer idle, so the next night leaves it.
     await credit({ userId: other.userId, source: 'challenge', referenceType: 'challenge', referenceId: 'c1', amount: 70, title: '10K steps', localDay: DAY });
-    await CoinBalanceModel.updateOne({ _id: other.userId }, { $set: { lastCreditAt: new Date(Date.now() - 100 * DAYS) } });
-    await runDailyJobs(runDay);
-    expect((await CoinBalanceModel.findById(other.userId).lean())?.balanceMc).toBe(70_000); // claimed already: not swept
+    await expireIdleWallets();
+    expect((await CoinBalanceModel.findById(other.userId).lean())?.balanceMc).toBe(70_000);
   });
 });
 

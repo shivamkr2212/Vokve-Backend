@@ -3,6 +3,7 @@ import { env } from '../config/env.js';
 import { raiseAlert } from './alerts.js';
 import { APPLE_ISSUER, audiences } from './appleIdentity.js';
 import { ApiError } from './errors.js';
+import { Breaker, serverFailed } from './breaker.js';
 import { logger } from './logger.js';
 
 /**
@@ -68,14 +69,17 @@ export interface AppleTokenTransport {
 /** Apple refused the code itself: used already, or older than its five minutes. */
 export class AppleCodeRefused extends Error {}
 
+/** Account deletion stops waiting on Apple while it is down (RULES D13); the failure is reported as it is today. */
+const apple = new Breaker('apple');
+
 const httpTransport: AppleTokenTransport = {
   async exchange(form) {
-    const response = await fetch(TOKEN_URL, {
+    const response = await apple.run(() => fetch(TOKEN_URL, {
       method: 'POST',
       headers: { 'content-type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams(form),
       signal: AbortSignal.timeout(8000),
-    });
+    }), serverFailed);
     const body = (await response.json().catch(() => ({}))) as Record<string, unknown>;
     if (!response.ok) {
       if (body.error === 'invalid_grant') throw new AppleCodeRefused(String(body.error_description ?? 'invalid_grant'));
@@ -87,12 +91,12 @@ const httpTransport: AppleTokenTransport = {
     };
   },
   async revoke(form) {
-    const response = await fetch(REVOKE_URL, {
+    const response = await apple.run(() => fetch(REVOKE_URL, {
       method: 'POST',
       headers: { 'content-type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams(form),
       signal: AbortSignal.timeout(8000),
-    });
+    }), serverFailed);
     if (!response.ok) {
       const body = (await response.json().catch(() => ({}))) as Record<string, unknown>;
       throw new Error(`Apple revoke endpoint answered ${response.status}: ${String(body.error ?? '')}`);

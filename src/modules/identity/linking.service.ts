@@ -63,7 +63,7 @@ export function signInWaysOf(user: { passwordHash: string; googleId?: string | n
   if (user.googleId) ways.push('google');
   if (user.appleId) ways.push('apple');
   if (user.facebookId) ways.push('facebook');
-  if (user.passwordHash.startsWith('$2')) ways.push('password');
+  if (hasPassword(user)) ways.push('password');
   return ways;
 }
 

@@ -1,4 +1,5 @@
 import { networkInterfaces } from 'node:os';
+import { trace } from '@opentelemetry/api';
 import pino from 'pino';
 import { env, isTest } from '../config/env.js';
 import { colors, prettyStream } from './prettyLog.js';
@@ -14,6 +15,11 @@ const stdout = pino.destination({ dest: 1, sync: true });
 export const logger = pino(
   {
     level: isTest ? 'silent' : env.LOG_LEVEL,
+    // The trace a line belongs to, where there is one (RULES X12).
+    mixin: () => {
+      const span = trace.getActiveSpan();
+      return span?.isRecording() ? { traceId: span.spanContext().traceId } : {};
+    },
     redact: ['req.headers.authorization', '*.password', '*.code', '*.token', '*.refreshToken', 'errorDetails.linkToken'],
   },
   prettyLogs ? prettyStream(text => stdout.write(text)) : stdout,

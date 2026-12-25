@@ -1,10 +1,10 @@
-import bcrypt from 'bcryptjs';
 import { z } from 'zod';
 import { verifyAppleIdToken } from '../../lib/appleIdentity.js';
 import { revokeAppleAuthorization, type RevocationResult } from '../../lib/appleTokens.js';
 import { ApiError } from '../../lib/errors.js';
 import { verifyFacebookProof, type FacebookProof } from '../../lib/facebookIdentity.js';
 import { verifyGoogleIdToken } from '../../lib/googleIdentity.js';
+import { verifyPassword } from '../../lib/passwords.js';
 import type { DeletionConfirmation } from '../../contracts/index.js';
 import { hasPassword } from './password.js';
 import type { UserDoc } from './models.js';
@@ -114,7 +114,7 @@ export async function confirmMember(
 
   if (method === 'password') {
     if (!proof.password) throw Errors422('password', 'Enter your password');
-    if (!(await bcrypt.compare(proof.password, user.passwordHash))) {
+    if (!(await verifyPassword(proof.password, user.passwordHash))) {
       throw new ApiError(422, 'PASSWORD_INCORRECT', 'That is not your password.', { password: 'That is not your password.' });
     }
     return { method, appleRevocation: null };

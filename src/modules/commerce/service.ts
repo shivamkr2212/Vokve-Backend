@@ -493,9 +493,9 @@ export async function listItems(query: CatalogueQuery = {}): Promise<{ data: Sho
 // window old — a unit sold a moment ago can still read as in stock; the
 // checkout's own transaction is what decides (RULES R2, R8).
 
-const catalogueCache = new Memo<Awaited<ReturnType<typeof listItems>>>('shop-items', 15_000, 300);
-const treeCache = new Memo<Awaited<ReturnType<typeof shopTree>>>('shop-tree', 30_000, 1);
-const itemCache = new Memo<ShopItem>('shop-item', 15_000, 2_000);
+const catalogueCache = new Memo<Awaited<ReturnType<typeof listItems>>>('shop-items', 15_000, 300, { shared: true });
+const treeCache = new Memo<Awaited<ReturnType<typeof shopTree>>>('shop-tree', 30_000, 1, { shared: true });
+const itemCache = new Memo<ShopItem>('shop-item', 15_000, 2_000, { shared: true });
 
 /** A page of the catalogue, as `GET /shop/items` serves it. */
 export function catalogueForApp(query: CatalogueQuery): Promise<Awaited<ReturnType<typeof listItems>>> {

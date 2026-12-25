@@ -1,4 +1,3 @@
-import bcrypt from 'bcryptjs';
 import { z } from 'zod';
 import { env } from '../../config/env.js';
 import { verifyAppleIdToken } from '../../lib/appleIdentity.js';
@@ -8,6 +7,7 @@ import { verifyGoogleIdToken } from '../../lib/googleIdentity.js';
 import { getConfig } from '../../config/remote.js';
 import { ApiError, Errors } from '../../lib/errors.js';
 import { newId } from '../../lib/ids.js';
+import { checkSignIn, hashPassword, upgradeHash } from '../../lib/passwords.js';
 import { hashToken, IDENTITY_LINK_TTL_SECONDS, newRefreshToken, signAccessToken, signIdentityLinkToken, signStepUpToken } from '../../lib/tokens.js';
 import { authResponseSchema, genderSchema, type AuthResponse } from '../../contracts/index.js';
 import { clearPushToken, startCounting, stopCounting } from '../devices/service.js';
@@ -44,8 +44,8 @@ export type SignUpBody = z.infer<typeof signUpBody>;
 export const signInBody = z.object({
   /** The client's field is called `email` but holds an email or a phone. */
   email: z.string().trim().min(1, 'Enter your email or phone number').max(254, 'That is too long for an email or phone number'),
-  // Bounded: bcrypt reads 72 bytes and no more, and an unbounded string is
-  // also an unbounded rate-limit key.
+  // Bounded: an unbounded string is an unbounded amount of hashing, and an
+  // unbounded rate-limit key.
   password: z.string().min(1, 'Enter your password').max(256, 'That is too long for a password'),
 });
 
@@ -98,7 +98,7 @@ export async function signUp(body: SignUpBody, meta: Meta) {
   // at all, the other one is used rather than sending nothing.
   const { otp } = await getConfig();
   const channel = isChannelUsable(otp.signupChannel) ? otp.signupChannel : otp.signupChannel === 'email' ? 'sms' : 'email';
-  const passwordHash = await bcrypt.hash(body.password, 12);
+  const passwordHash = await hashPassword(body.password);
   return createChallenge({
     channel,
     purpose: 'signup',
@@ -271,7 +271,7 @@ export async function verifyOtp(verificationId: string, code: string, meta: Meta
 
 export async function signIn(identifier: string, password: string, meta: Meta): Promise<AuthResponse> {
   const user = await findByIdentifier(identifier);
-  const ok = user ? await bcrypt.compare(password, user.passwordHash) : await bcrypt.compare(password, DUMMY_HASH);
+  const ok = await checkSignIn(password, user?.passwordHash ?? null);
   if (!user || !ok || user.deletedAt) {
     throw new ApiError(401, 'INVALID_CREDENTIALS', 'That email or phone and password do not match.');
   }
@@ -279,6 +279,10 @@ export async function signIn(identifier: string, password: string, meta: Meta): 
   if (!user.phoneVerifiedAt && !user.emailVerifiedAt) {
     throw new ApiError(403, 'CONTACT_NOT_VERIFIED', 'Verify your email or phone number to continue.');
   }
+  // An older hash becomes today's, now that the password is in hand (RULES Z2).
+  const stored = user.passwordHash;
+  await upgradeHash(password, stored, next =>
+    UserModel.updateOne({ _id: user._id, passwordHash: stored }, { $set: { passwordHash: next } }));
   await signedInOn(user, meta);
   return issueSession(user, { ...meta, method: 'password' });
 }
@@ -633,9 +637,6 @@ async function signedInOn(user: UserDoc, meta: Meta): Promise<void> {
   if (meta.deviceId) await startCounting(user._id, meta.deviceId, new Date(), meta.appVersion);
 }
 
-/** Constant-time-ish: always run one bcrypt compare so a missing user is not faster. */
-const DUMMY_HASH = '$2a$12$C6UzMDM.H6dfI/f/IKcEeO5aKq3wHjJ7a1pQd9dfZKQv0Xw1ZbUeq';
-
 export async function findByIdentifier(identifier: string): Promise<UserDoc | null> {
   const value = identifier.trim();
   if (value.includes('@')) {
@@ -710,7 +711,7 @@ export async function resetPassword(verificationId: string, code: string, passwo
   if (challenge.channel === 'email' && !user.emailVerifiedAt) {
     await claimUnprovenAccount(user, 'password_reset');
   }
-  user.passwordHash = await bcrypt.hash(password, 12);
+  user.passwordHash = await hashPassword(password);
   await user.save();
   await RefreshTokenModel.updateMany({ userId: user._id, revokedAt: null }, { $set: { revokedAt: new Date(), revokedReason: 'password_reset' } });
   await endAllWebSessions(user._id, 'password_reset');

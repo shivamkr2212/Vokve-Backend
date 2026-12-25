@@ -1,10 +1,10 @@
 import crypto from 'node:crypto';
-import bcrypt from 'bcryptjs';
 import type { Request } from 'express';
 import { z } from 'zod';
-import { getKV } from '../../db/redis.js';
 import { ApiError, Errors } from '../../lib/errors.js';
 import { newId } from '../../lib/ids.js';
+import { countAttempt } from '../../lib/kvSafe.js';
+import { checkSignIn, hashPassword, upgradeHash, verifyPassword } from '../../lib/passwords.js';
 import { newTotpSecret, totpUri, verifyTotp } from '../../lib/totp.js';
 import type { StaffPrincipal } from '../../middleware/context.js';
 import { operatorOf, recordAuthEvent } from './activity.js';
@@ -26,8 +26,6 @@ export const SESSION_HOURS = 12;
 const IDLE_MINUTES = 120;
 const LOCK_AFTER = 5;
 const LOCK_MINUTES = 15;
-/** Same cost as members' passwords, and the same dummy so a missing account takes as long. */
-const DUMMY_HASH = '$2a$12$C6UzMDM.H6dfI/f/IKcEeO5aKq3wHjJ7a1pQd9dfZKQv0Xw1ZbUeq';
 
 export const passwordSchema = z
   .string()
@@ -56,9 +54,6 @@ export function temporaryPassword(): string {
   return `${out.slice(0, 12)}7k`;
 }
 
-export function hashPassword(password: string): Promise<string> {
-  return bcrypt.hash(password, 12);
-}
 
 type Actor = { kind: 'staff' | 'unknown'; id: string | null; role: string | null; name: string | null; email: string | null; managerId: string | null };
 const actorFor = (staff: StaffDoc): Actor => ({ kind: 'staff', id: staff._id, role: staff.role, name: staff.name, email: staff.email, managerId: staff.managerId ?? null });
@@ -88,7 +83,7 @@ export async function login(req: Request, body: z.infer<typeof loginBody>) {
   const staff = (await StaffModel.findOne({ email: body.email }).lean()) as StaffDoc | null;
 
   if (!staff || staff.status === 'deleted') {
-    await bcrypt.compare(body.password, DUMMY_HASH);
+    await checkSignIn(body.password, null);
     await recordAuthEvent(req, 'login_failed', { kind: 'unknown', id: null, role: null, name: null, email: body.email, managerId: null }, false, 'STAFF_LOGIN_FAILED');
     throw refused();
   }
@@ -111,7 +106,7 @@ export async function login(req: Request, body: z.infer<typeof loginBody>) {
     throw error;
   };
 
-  if (!(await bcrypt.compare(body.password, staff.passwordHash))) {
+  if (!(await checkSignIn(body.password, staff.passwordHash))) {
     return failed('STAFF_LOGIN_FAILED', refused());
   }
   // Only now — with the password proven — does the answer say anything
@@ -141,6 +136,9 @@ export async function login(req: Request, body: z.infer<typeof loginBody>) {
     );
     mfa = true;
   }
+
+  await upgradeHash(body.password, staff.passwordHash, next =>
+    StaffModel.updateOne({ _id: staff._id, passwordHash: staff.passwordHash }, { $set: { passwordHash: next } }));
 
   const setup = needsSetup(staff);
   const session = await openSession(staff, req, mfa, setup.changePassword || setup.enrollTotp);
@@ -247,10 +245,10 @@ export const changePasswordBody = z
 
 export async function changeOwnPassword(req: Request, who: StaffPrincipal, body: z.infer<typeof changePasswordBody>) {
   const staff = await loadSelf(who);
-  if (!(await bcrypt.compare(body.currentPassword, staff.passwordHash))) {
+  if (!(await verifyPassword(body.currentPassword, staff.passwordHash))) {
     throw Errors.validation({ currentPassword: 'That is not your current password.' });
   }
-  if (await bcrypt.compare(body.newPassword, staff.passwordHash)) {
+  if (await verifyPassword(body.newPassword, staff.passwordHash)) {
     throw Errors.validation({ newPassword: 'Choose a password different from the current one.' });
   }
   await StaffModel.updateOne(
@@ -337,8 +335,8 @@ export async function revokeOwnSession(who: StaffPrincipal, sessionId: string) {
  */
 export async function loginThrottled(ip: string | undefined, email: string): Promise<boolean> {
   const [byIp, byEmail] = await Promise.all([
-    ip ? getKV().incrWithTtl(`rl:staff-login-ip:${ip}`, 900) : Promise.resolve(0),
-    getKV().incrWithTtl(`rl:staff-login-email:${email}`, 900),
+    ip ? countAttempt(`rl:staff-login-ip:${ip}`, 900) : Promise.resolve(0),
+    countAttempt(`rl:staff-login-email:${email}`, 900),
   ]);
   return byIp > 300 || byEmail > 20;
 }

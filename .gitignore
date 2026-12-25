@@ -1,6 +1,8 @@
-.github/
 node_modules
 dist
+# The build being made, and the one before it (deploy/deploy.sh).
+dist.next
+dist.last
 *.log
 
 # Secrets. Every key this server holds lives in the environment, so `.env` is

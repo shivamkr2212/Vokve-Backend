@@ -1,4 +1,3 @@
-import { MongoMemoryReplSet } from 'mongodb-memory-server';
 import mongoose from 'mongoose';
 import { afterAll, afterEach, beforeAll, inject } from 'vitest';
 
@@ -7,7 +6,16 @@ process.env.OTP_DEV_ECHO = 'true';
 process.env.JWT_SECRET = 'test-secret-test-secret-test-secret';
 // The operator's door is open in tests, so the admin API can be exercised.
 process.env.ADMIN_API_KEY = 'test-admin-key-test-admin-key';
-delete process.env.REDIS_URL;
+// Emptied, not deleted, for the reason given for SMTP below: `.env` would
+// fill it back in with the real one.
+process.env.REDIS_URL = '';
+// The database is the in-memory one `beforeAll` starts. Until then — and in
+// `env`, which is read before it — this stands in, so that no test can hold,
+// reach or print the address and password a developer's `.env` carries.
+process.env.MONGODB_URI = 'mongodb://127.0.0.1:1/never';
+// Nor a real bucket to put a backup in, nor a collector to send traces to.
+process.env.BACKUP_S3_BUCKET = '';
+process.env.OTEL_EXPORTER_OTLP_ENDPOINT = '';
 // The job queue (BullMQ) needs a real Redis: the one `globalSetup.ts` started.
 // Each file gets its own key prefix, so no file sees another's queue.
 process.env.CRON_REDIS_URL = inject('cronRedisUrl');
@@ -70,16 +78,19 @@ process.env.OPS_TELEGRAM_CHAT_ID = '';
 process.env.OPS_WEBHOOK_URL = '';
 process.env.OPS_EMAIL = '';
 
-let replSet: MongoMemoryReplSet;
-
 beforeAll(async () => {
-  // Transactions need a replica set — a single-node one is enough.
-  replSet = await MongoMemoryReplSet.create({ replSet: { count: 1, storageEngine: 'wiredTiger' } });
-  process.env.MONGODB_URI = replSet.getUri('vokve_test');
+  // One database for the whole run, started by `globalSetup.ts`: files run
+  // one after another, and each used to start its own and spend fifteen
+  // seconds building a hundred collections' indexes before its first test.
+  process.env.MONGODB_URI = inject('mongoUri');
   const { connectMongo } = await import('../src/db/mongo.js');
   await connectMongo(process.env.MONGODB_URI);
   await mongoose.connection.db!.admin().command({ ping: 1 });
-  // Ensure indexes exist before tests rely on unique constraints.
+  // Anything the last file wrote after its own last test.
+  const left = await mongoose.connection.db!.collections();
+  await Promise.all(left.map(c => c.deleteMany({})));
+  // Ensure indexes exist before tests rely on unique constraints — and put
+  // back any that a test in an earlier file dropped.
   await Promise.all(Object.values(mongoose.models).map(m => m.syncIndexes()));
 });
 
@@ -106,5 +117,4 @@ afterAll(async () => {
   const { closeCronQueue } = await import('../src/jobs/queue.js');
   await closeCronQueue();
   await mongoose.disconnect();
-  await replSet?.stop();
 });

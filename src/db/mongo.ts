@@ -2,9 +2,25 @@ import mongoose from 'mongoose';
 import { env } from '../config/env.js';
 import { logger } from '../lib/logger.js';
 
-export async function connectMongo(uri = env.MONGODB_URI): Promise<void> {
+/**
+ * How long one read may run for a member (RULES D14). The app stops waiting
+ * after 15 s, so past this the database is working for nobody. Set by the
+ * API alone — a job may honestly need longer.
+ */
+export const API_QUERY_TIMEOUT_MS = 20_000;
+
+export async function connectMongo(uri = env.MONGODB_URI, options: { queryTimeoutMs?: number } = {}): Promise<void> {
   mongoose.set('strictQuery', true);
-  await mongoose.connect(uri, { autoIndex: true });
+  if (options.queryTimeoutMs) mongoose.set('maxTimeMS', options.queryTimeoutMs);
+  await mongoose.connect(uri, {
+    autoIndex: true,
+    // The driver's defaults are 30 s to find a server and no limit at all on
+    // waiting for a free connection: a database that is gone, or a pool that
+    // is spent, held every request until the phone had given up on it.
+    serverSelectionTimeoutMS: 8_000,
+    connectTimeoutMS: 10_000,
+    waitQueueTimeoutMS: 10_000,
+  });
   logger.info({ db: mongoose.connection.name }, 'mongo connected');
 }
 

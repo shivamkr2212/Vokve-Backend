@@ -51,3 +51,28 @@ export const requireAuth: RequestHandler = async (req, res, next) => {
   req.ctx.authenticatedAt = claims.auth !== null ? new Date(claims.auth * 1000) : undefined;
   next();
 };
+
+/** The most that is thrown away for a caller who is being refused: what the largest parser here takes. */
+const MOST_DISCARDED_BYTES = 12 * 1024 * 1024;
+
+/**
+ * `requireAuth` for a route with a large body, asked before the body is read.
+ *
+ * The phone is still sending when it is refused. Answering then closes the
+ * connection under it, and it sees a dropped network rather than the 401
+ * that tells it to renew its session — so it sends the same megabytes again.
+ * What is left is let run past, unparsed and unkept, and then it is answered.
+ */
+export const requireAuthBeforeBody: RequestHandler = (req, res, next) =>
+  requireAuth(req, res, refused => {
+    const size = Number(req.headers['content-length'] ?? Number.NaN);
+    if (!refused || req.complete || !(size <= MOST_DISCARDED_BYTES)) return next(refused);
+    let answered = false;
+    const answer = () => {
+      if (answered) return;
+      answered = true;
+      next(refused);
+    };
+    req.once('end', answer).once('error', answer).once('close', answer);
+    req.resume();
+  });

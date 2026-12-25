@@ -2,8 +2,9 @@ import request from 'supertest';
 import { createApp } from '../src/app.js';
 import { DeviceModel } from '../src/modules/devices/models.js';
 import { seed } from '../src/seed/seed.js';
+import { serve } from './serve.js';
 
-export const app = createApp();
+export const app = await serve(createApp());
 
 export const baseHeaders = {
   'x-vokve-platform': 'android',

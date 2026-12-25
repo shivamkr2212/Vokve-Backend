@@ -1,7 +1,7 @@
 import { timingSafeEqual } from 'node:crypto';
 import type { RequestHandler } from 'express';
 import { env } from '../config/env.js';
-import { getKV } from '../db/redis.js';
+import { countAttempt, isMarked, mark } from '../lib/kvSafe.js';
 import { ApiError, Errors } from '../lib/errors.js';
 import { verifyAdminSession } from '../lib/tokens.js';
 import { resolveSession } from '../modules/staff/auth.service.js';
@@ -116,11 +116,11 @@ const ADMIN_FAILURES_ALLOWED = 20;
 export const ADMIN_LOCKOUT_SECONDS = 15 * 60;
 
 export async function adminLockedOut(ip: string | undefined): Promise<boolean> {
-  return ip ? getKV().has(`admin-auth-lock:${ip}`) : false;
+  return ip ? isMarked(`admin-auth-lock:${ip}`) : false;
 }
 
 export async function recordAdminFailure(ip: string | undefined): Promise<void> {
   if (!ip) return;
-  const failures = await getKV().incrWithTtl(`rl:admin-auth-fail:${ip}`, ADMIN_LOCKOUT_SECONDS);
-  if (failures >= ADMIN_FAILURES_ALLOWED) await getKV().setIfAbsent(`admin-auth-lock:${ip}`, ADMIN_LOCKOUT_SECONDS);
+  const failures = await countAttempt(`rl:admin-auth-fail:${ip}`, ADMIN_LOCKOUT_SECONDS);
+  if (failures >= ADMIN_FAILURES_ALLOWED) await mark(`admin-auth-lock:${ip}`, ADMIN_LOCKOUT_SECONDS);
 }

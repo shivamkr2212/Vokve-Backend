@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import type { SiteWaitlistBody } from '../../contracts/site.js';
-import { getKV } from '../../db/redis.js';
+import { countAttempt } from '../../lib/kvSafe.js';
 import { Errors } from '../../lib/errors.js';
 import { newId } from '../../lib/ids.js';
 import { logger } from '../../lib/logger.js';
@@ -26,11 +26,10 @@ const LIMITS = [
 const ALL_PER_DAY = 5_000;
 
 async function overLimit(ip: string): Promise<number | null> {
-  const kv = getKV();
   for (const limit of LIMITS) {
-    if ((await kv.incrWithTtl(limit.key(ip), limit.seconds)) > limit.max) return limit.seconds;
+    if ((await countAttempt(limit.key(ip), limit.seconds)) > limit.max) return limit.seconds;
   }
-  if ((await kv.incrWithTtl(`rl:site-waitlist-all:${new Date().toISOString().slice(0, 10)}`, 26 * 60 * 60)) > ALL_PER_DAY) {
+  if ((await countAttempt(`rl:site-waitlist-all:${new Date().toISOString().slice(0, 10)}`, 26 * 60 * 60)) > ALL_PER_DAY) {
     logger.warn({ ceiling: ALL_PER_DAY }, 'site.waitlist_daily_ceiling');
     return 60 * 60;
   }

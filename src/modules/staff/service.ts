@@ -2,7 +2,8 @@ import { z } from 'zod';
 import { ApiError, Errors } from '../../lib/errors.js';
 import { newId } from '../../lib/ids.js';
 import type { StaffPrincipal } from '../../middleware/context.js';
-import { hashPassword, listSessions, revokeSessions, temporaryPassword } from './auth.service.js';
+import { hashPassword } from '../../lib/passwords.js';
+import { listSessions, revokeSessions, temporaryPassword } from './auth.service.js';
 import { StaffModel, type StaffDoc } from './models.js';
 import {
   AGENT_GRANTABLE, ALL_PERMISSIONS, PERMISSION_GROUPS, PERMISSION_PRESETS, effectivePermissions, isPermission,

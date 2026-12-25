@@ -9,24 +9,33 @@ concurrency:
   group: deploy-prod
   cancel-in-progress: false
 
+permissions:
+  contents: read
+
 jobs:
+  # Nothing reaches members that has not passed (RULES Q1).
+  test:
+    uses: ./.github/workflows/test.yml
+
   deploy:
+    needs: test
     runs-on: ubuntu-latest
     steps:
-      - name: Deploy via SSH
+      - name: Deploy via SSH, and roll back if it is not healthy
         uses: appleboy/ssh-action@v1.2.0
         with:
           host: ${{ secrets.EC2_HOST }}
           username: ${{ secrets.EC2_USER }}
           key: ${{ secrets.EC2_SSH_KEY }}
+          command_timeout: 20m
           script_stop: true
           script: |
             sudo -i bash <<'EOF'
             set -e
             cd /var/www/Vokve-Backend
             git fetch origin main
-            git reset --hard origin/main
-            REDISMS_DISABLE_POSTINSTALL=1 npm ci
-            NODE_OPTIONS="--max-old-space-size=2048" npm run build
-            pm2 reload vokve-api-3003 --update-env
-            pm2 reload vokve-worker --update-env || pm2 start dist/worker.js --name vokve-worker --kill-timeout 60000 --update-env
+            # The script as it is in the commit being deployed, from outside
+            # the checkout it is about to change.
+            git show ${{ github.sha }}:deploy/deploy.sh > /tmp/vokve-deploy.sh
+            VOKVE_DIR=/var/www/Vokve-Backend bash /tmp/vokve-deploy.sh ${{ github.sha }} </dev/null
+            EOF

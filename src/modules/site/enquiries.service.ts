@@ -2,7 +2,7 @@ import type { Request } from 'express';
 import { z } from 'zod';
 import { getConfig } from '../../config/remote.js';
 import { SITE_ENQUIRY_STATUSES, type SiteEnquiryBody } from '../../contracts/site.js';
-import { getKV } from '../../db/redis.js';
+import { countAttempt } from '../../lib/kvSafe.js';
 import { ApiError, Errors } from '../../lib/errors.js';
 import { newId } from '../../lib/ids.js';
 import { claimedVisitorIp, isSiteRequest } from '../../lib/siteKey.js';
@@ -49,12 +49,11 @@ const PER_EMAIL_PER_DAY = 5;
 const ALL_PER_DAY = 500;
 
 async function overLimit(ip: string, email: string): Promise<number | null> {
-  const kv = getKV();
   for (const limit of LIMITS) {
-    if ((await kv.incrWithTtl(limit.key(ip), limit.seconds)) > limit.max) return limit.seconds;
+    if ((await countAttempt(limit.key(ip), limit.seconds)) > limit.max) return limit.seconds;
   }
-  if ((await kv.incrWithTtl(`rl:site-contact-email:${email.toLowerCase()}`, 24 * 60 * 60)) > PER_EMAIL_PER_DAY) return 24 * 60 * 60;
-  if ((await kv.incrWithTtl(`rl:site-contact-all:${new Date().toISOString().slice(0, 10)}`, 26 * 60 * 60)) > ALL_PER_DAY) {
+  if ((await countAttempt(`rl:site-contact-email:${email.toLowerCase()}`, 24 * 60 * 60)) > PER_EMAIL_PER_DAY) return 24 * 60 * 60;
+  if ((await countAttempt(`rl:site-contact-all:${new Date().toISOString().slice(0, 10)}`, 26 * 60 * 60)) > ALL_PER_DAY) {
     logger.warn({ ceiling: ALL_PER_DAY }, 'site.contact_daily_ceiling');
     return 60 * 60;
   }

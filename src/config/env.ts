@@ -153,6 +153,15 @@ const envSchema = z.object({
     .string()
     .optional()
     .transform(v => v !== 'false' && v !== '0'),
+  /**
+   * Where traces are sent (RULES X12): the base URL of an OTLP/HTTP
+   * collector, `https://otlp-gateway-….grafana.net/otlp`. Its login goes in
+   * `OTEL_EXPORTER_OTLP_HEADERS`, which the exporter reads itself. Unset
+   * means no tracing, and none of it is loaded.
+   */
+  OTEL_EXPORTER_OTLP_ENDPOINT: unsetWhenBlank(z.string().url()),
+  /** The share of requests traced, 0 to 1. */
+  OTEL_SAMPLE_RATIO: z.preprocess(value => (value === '' ? undefined : value), z.coerce.number().min(0).max(1).default(0.1)),
   LOG_LEVEL: z.string().default('info'),
   /**
    * `pretty` prints coloured one-line logs (errors red, warnings orange,
@@ -254,6 +263,16 @@ const envSchema = z.object({
    * and costs more per view than it needs to.
    */
   AWS_S3_PUBLIC_BASE: unsetWhenBlank(z.string().url()),
+
+  /**
+   * Where the nightly database copy goes (RULES J5): a **private** bucket of
+   * its own, never `AWS_S3_BUCKET`, which is served to the public. Written
+   * with the AWS keys above, which need only `s3:PutObject` on it. Unset
+   * means the job runs and says it took nothing.
+   */
+  BACKUP_S3_BUCKET: unsetWhenBlank(z.string().min(3)),
+  /** The bucket's region where it is not `AWS_REGION` — better if it is not. */
+  BACKUP_S3_REGION: unsetWhenBlank(z.string().min(1)),
 
   /**
    * The **web** OAuth client id(s) Google ID tokens are checked against

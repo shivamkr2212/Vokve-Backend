@@ -1,4 +1,5 @@
 import { hasServiceAccount, resolveServiceAccount } from '../config/serviceAccount.js';
+import { Breaker } from './breaker.js';
 import { logger } from './logger.js';
 
 /**
@@ -40,6 +41,18 @@ export interface PlayVerdict {
   licensing: string | null;
 }
 
+/**
+ * Every signed upload waits on this call, so it stops being made while
+ * Google is down (RULES D13). A token Google refuses is a 4xx and says
+ * nothing about Google.
+ */
+const google = new Breaker('play_integrity', {
+  isFailure: error => {
+    const status = Number((error as { response?: { status?: unknown }; status?: unknown } | null)?.response?.status ?? (error as { status?: unknown } | null)?.status);
+    return !(status >= 400 && status < 500 && status !== 429);
+  },
+});
+
 let decoder: PlayIntegrityDecoder | null = null;
 
 export function setPlayIntegrityDecoder(next: PlayIntegrityDecoder | null): void {
@@ -64,12 +77,12 @@ export async function configurePlayIntegrityFromEnv(): Promise<boolean> {
     const client = await auth.getClient();
     decoder = {
       async decode(token, packageName) {
-        const response = await client.request<{ tokenPayloadExternal?: IntegrityTokenPayload }>({
+        const response = await google.run(() => client.request<{ tokenPayloadExternal?: IntegrityTokenPayload }>({
           url: `https://playintegrity.googleapis.com/v1/${encodeURIComponent(packageName)}:decodeIntegrityToken`,
           method: 'POST',
           data: { integrityToken: token },
           timeout: 10_000,
-        });
+        }));
         return response.data.tokenPayloadExternal ?? {};
       },
     };

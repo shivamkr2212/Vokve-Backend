@@ -1,4 +1,5 @@
 import { isTest } from '../config/env.js';
+import { getKV } from '../db/redis.js';
 
 /**
  * A short-lived, in-process copy of a read that every member gets the same
@@ -20,6 +21,13 @@ import { isTest } from '../config/env.js';
  *
  * Cached answers are shared between requests: callers must not change them.
  *
+ * A cache made with `shared` also keeps its reads in Redis, so one process's
+ * read answers the others — with several processes, and just after a deploy
+ * has emptied them all, a page is read once per window rather than once per
+ * process. Only for answers that are plain JSON: what comes back from Redis
+ * has been through `JSON.stringify`, which would turn a Map into `{}` and a
+ * Date into a string.
+ *
  * Off in tests by default: the suites write to the database directly and
  * read straight back, and a cache would answer with what was there before.
  * `test/highTraffic.test.ts` turns it on to test it.
@@ -32,6 +40,8 @@ export class Memo<T> {
     private readonly ttlMs: number,
     /** Most keys kept; the least recently used goes first. */
     private readonly maxEntries = 500,
+    /** `shared`: also kept in Redis for the other processes. Plain JSON answers only. */
+    private readonly options: { shared?: boolean } = {},
   ) {
     registry.add(this as Memo<unknown>);
   }
@@ -49,7 +59,11 @@ export class Memo<T> {
     // As a real promise: a loader handing back a query (a thenable that
     // runs again on every `then`) would otherwise be run once per caller —
     // and Mongoose refuses a query run twice.
-    const entry = { expiresAt: now + this.ttlMs, value: Promise.resolve(load()) };
+    const entry: { expiresAt: number; value: Promise<T> } = { expiresAt: now + this.ttlMs, value: Promise.resolve() as Promise<never> };
+    entry.value = this.options.shared
+      // Kept here only for what is left of its window: two layers must not add up to twice the age.
+      ? this.throughRedis(key, load, readAt => { entry.expiresAt = Math.min(entry.expiresAt, readAt + this.ttlMs); })
+      : Promise.resolve(load());
     this.entries.delete(key);
     this.entries.set(key, entry);
     entry.value.catch(() => {
@@ -61,6 +75,22 @@ export class Memo<T> {
       this.entries.delete(oldest);
     }
     return entry.value;
+  }
+
+  /** Redis first, then the database — and Redis told, where it answered. */
+  private async throughRedis(key: string, load: () => Promise<T>, keptSince: (readAt: number) => void): Promise<T> {
+    const shared = getKV().shared;
+    // While a write on the panel is still being announced, Redis may hold what it replaced.
+    if (!shared || forgetting > 0) return load();
+    const found = await shared.read(`${this.name}:${key}`);
+    if (found?.hit) {
+      keptSince(found.hit.readAt);
+      return found.hit.value as T;
+    }
+    const readAt = Date.now();
+    const value = await load();
+    if (found) void shared.write(`${this.name}:${key}`, value, { generation: found.generation, readAt, ttlMs: this.ttlMs });
+    return value;
   }
 
   clear(): void {
@@ -75,13 +105,23 @@ export class Memo<T> {
 const registry = new Set<Memo<unknown>>();
 let enabled = !isTest;
 
+/** Writes on the panel whose word to Redis is still on its way. */
+let forgetting = 0;
+
 /**
- * Forgets every cached read in this process. Called after an operator's
- * write (`app.ts`), so the panel's change shows on the next request here;
- * another process catches up when its own window runs out.
+ * Forgets every cached read in this process, and everything in Redis.
+ * Called after an operator's write (`app.ts`), so the panel's change shows
+ * on the next request here; another process catches up when its own window
+ * runs out.
  */
 export function clearMemos(): void {
   for (const memo of registry) memo.clear();
+  const shared = enabled ? getKV().shared : null;
+  if (!shared) return;
+  forgetting += 1;
+  void shared.forget().finally(() => {
+    forgetting -= 1;
+  });
 }
 
 /** For tests: switch caching on or off, starting empty either way. */

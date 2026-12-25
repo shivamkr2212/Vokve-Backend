@@ -1,10 +1,11 @@
-import bcrypt from 'bcryptjs';
 import { z } from 'zod';
 import type { User } from '../../contracts/index.js';
 import { Errors } from '../../lib/errors.js';
 import { forgetFirebaseUser, verifyFirebasePhoneToken } from '../../lib/firebasePhone.js';
+import { verifyPassword } from '../../lib/passwords.js';
 import { signUpBody } from '../identity/auth.service.js';
 import { UserModel, type UserDoc } from '../identity/models.js';
+import { hasPassword } from '../identity/password.js';
 import { phoneProvenElsewhere, releaseUnprovenPhone } from '../identity/phoneClaims.js';
 import { toUser } from '../identity/serialize.js';
 import { AuditLogModel } from '../platform/models.js';
@@ -49,8 +50,6 @@ export const phoneVerifyBody = z
 
 const TAKEN = 'That number is already registered to another account.';
 
-/** A bcrypt hash; Google, Apple and deleted accounts carry strings that never are. */
-const hasPassword = (user: UserDoc) => user.passwordHash.startsWith('$2');
 
 async function problemsWith(
   user: UserDoc,
@@ -75,7 +74,7 @@ async function problemsWith(
       };
     }
     if (!password) return { password: 'Enter your password to change your number.' };
-    if (!(await bcrypt.compare(password, user.passwordHash))) {
+    if (!(await verifyPassword(password, user.passwordHash))) {
       return { password: 'That is not your password.' };
     }
   }

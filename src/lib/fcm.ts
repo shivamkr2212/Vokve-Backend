@@ -1,6 +1,10 @@
+import { Breaker } from './breaker.js';
 import { firebaseAdminApp } from './firebaseAdmin.js';
 import { logger } from './logger.js';
 import type { PushMessage, PushResult, PushTransport } from './push.js';
+
+/** One answer per token comes back even when some fail, so an error here is the channel itself (RULES D13). */
+const fcm = new Breaker('fcm');
 
 /** FCM's own words for a token that will never work again. */
 const DEAD_TOKEN_CODES = new Set([
@@ -43,7 +47,7 @@ export async function createFcmTransport(): Promise<PushTransport | null> {
       // `high` priority is what gets it past Doze; on iOS the background
       // push type and `content-available` are the equivalent, and APNs
       // caps those at priority 5.
-      const response = await messaging.sendEachForMulticast(
+      const response = await fcm.run(() => messaging.sendEachForMulticast(
         message.silent
           ? {
               tokens,
@@ -76,7 +80,7 @@ export async function createFcmTransport(): Promise<PushTransport | null> {
                 payload: { aps: { sound: 'default' } },
               },
             },
-      );
+      ));
       const invalid: string[] = [];
       response.responses.forEach((r, i) => {
         if (r.success) return;

@@ -12,6 +12,7 @@ import { verifyPaymentProof } from '../src/lib/payments.js';
 import { signAdminSession, signAccessToken } from '../src/lib/tokens.js';
 import { totpAt, totpCounter } from '../src/lib/totp.js';
 import { app, authed, baseHeaders, signUpAndRegister } from './helpers.js';
+import { serve } from './serve.js';
 
 /**
  * The pre-deploy security pass (2026-11-21): the operator's second factor,
@@ -259,8 +260,12 @@ describe('what a member may link as their photo', () => {
 describe('edges of the request', () => {
   it('reads no large body for a caller with no session', async () => {
     const big = { snapshot: 'x'.repeat(2_000_000) };
-    const res = await request(app).post('/v1/activity/ingest').set(baseHeaders).send(big);
-    expect(res.status).toBe(401);
+    // Several times: the answer used to race the body, and lose about one time in three.
+    for (let i = 0; i < 8; i += 1) {
+      const res = await request(app).post('/v1/activity/ingest').set(baseHeaders).send(big);
+      expect(res.status).toBe(401);
+      expect(res.body.error.code).toBeTruthy();
+    }
   });
 
   it('takes a request id only when it looks like one', async () => {
@@ -280,7 +285,7 @@ describe('edges of the request', () => {
 describe('CORS (RULES Z8)', () => {
   it('answers only the origins named, and avatars to anyone', async () => {
     env.CORS_ORIGINS = 'https://admin.vokve.test';
-    const locked = createApp();
+    const locked = await serve(createApp());
 
     const named = await request(locked).get('/v1/health').set('origin', 'https://admin.vokve.test');
     expect(named.headers['access-control-allow-origin']).toBe('https://admin.vokve.test');
@@ -295,7 +300,7 @@ describe('CORS (RULES Z8)', () => {
 
   it('in production with no list, no origin at all', async () => {
     env.NODE_ENV = 'production';
-    const production = createApp();
+    const production = await serve(createApp());
     env.NODE_ENV = 'test';
 
     const res = await request(production).get('/v1/health').set('origin', 'https://anyone.example');

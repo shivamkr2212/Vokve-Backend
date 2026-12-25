@@ -310,6 +310,7 @@ export const ROUTE_PERMISSIONS: Record<string, RouteRule> = {
   'GET /admin/analytics/overview': 'analytics.view',
   'GET /admin/analytics/signups': 'analytics.view',
   'GET /admin/health/fleet': 'diagnose.view',
+  'GET /admin/health/api': 'diagnose.view',
 
   // ─── Members ─────────────────────────────────────────────────────────────
   'GET /admin/users': 'members.view',

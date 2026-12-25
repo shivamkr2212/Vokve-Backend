@@ -1335,6 +1335,12 @@ export const CONFIG_DEFAULTS = {
       clockSkewMs: 300_000,
       /** Installs out by that much before it is the fleet's problem. */
       clockSkewInstalls: 10,
+      /** A route whose p95 is this slow, in milliseconds, is worth an alarm (RULES P24). */
+      apiP95Ms: 1_500,
+      /** Share of a route's requests answered with a server error. */
+      apiErrorShare: 0.05,
+      /** Requests a route needs in about twenty minutes before it is judged. */
+      apiMinRequests: 50,
     },
   },
   /**

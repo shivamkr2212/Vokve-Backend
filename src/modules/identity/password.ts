@@ -1,4 +1,5 @@
+import { isPasswordHash } from '../../lib/passwords.js';
 import type { UserDoc } from './models.js';
 
-/** A bcrypt hash. Google, Apple and deleted accounts carry strings that never are. */
-export const hasPassword = (user: UserDoc) => user.passwordHash.startsWith('$2');
+/** Whether the account has a password. Google, Apple and deleted accounts carry strings that never are one. */
+export const hasPassword = (user: Pick<UserDoc, 'passwordHash'>) => isPasswordHash(user.passwordHash);

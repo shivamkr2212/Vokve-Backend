@@ -1,6 +1,7 @@
-import nodemailer, { type Transporter } from 'nodemailer';
+import nodemailer, { type SendMailOptions, type Transporter } from 'nodemailer';
 import { env } from '../config/env.js';
 import { getKV } from '../db/redis.js';
+import { Breaker } from './breaker.js';
 import { logger } from './logger.js';
 
 /**
@@ -38,6 +39,23 @@ function getTransporter(): Transporter {
     socketTimeout: 12_000,
   });
   return transporter;
+}
+
+/**
+ * A refused address or message is that message's problem; a server that
+ * cannot be reached, will not sign us in or says it is over its limit is
+ * the mail server's (RULES D13).
+ */
+const smtp = new Breaker('smtp', {
+  isFailure: error => {
+    const { code, responseCode } = (error ?? {}) as { code?: string; responseCode?: number };
+    if (code && ['ECONNECTION', 'ECONNREFUSED', 'ETIMEDOUT', 'ESOCKET', 'EDNS', 'EAUTH'].includes(code)) return true;
+    return responseCode === undefined || (responseCode >= 400 && responseCode < 500) || responseCode === 535;
+  },
+});
+
+function deliver(message: SendMailOptions) {
+  return smtp.run(() => getTransporter().sendMail(message));
 }
 
 /**
@@ -94,7 +112,7 @@ export async function sendOtpEmail(to: string, code: string, purpose: OtpEmailPu
     <p style="font-size:13px;color:#6b7280;line-height:1.5;margin:0">Expires in ${ttlMinutes} minutes. Never share this code — VOKVE will never ask you for it.</p>
   </div></body></html>`;
 
-  await getTransporter().sendMail({ from: env.MAIL_FROM, to, subject, text, html });
+  await deliver({ from: env.MAIL_FROM, to, subject, text, html });
   const sentToday = await countSent();
   logger.info({ to: to.replace(/^(.).*(@.*)$/, '$1•••$2'), purpose, sentToday }, 'mail.sent');
   return sentToday;
@@ -108,7 +126,7 @@ export async function sendOtpEmail(to: string, code: string, purpose: OtpEmailPu
  * crash rate would only be in the way.
  */
 export async function sendOperationalEmail(to: string, subject: string, text: string): Promise<void> {
-  await getTransporter().sendMail({ from: env.MAIL_FROM, to, subject, text });
+  await deliver({ from: env.MAIL_FROM, to, subject, text });
   await countSent();
   logger.info({ to, subject }, 'mail.ops_sent');
 }
@@ -120,7 +138,7 @@ export async function sendOperationalEmail(to: string, subject: string, text: st
  * carries on where the team reads it.
  */
 export async function sendEnquiryReply(to: string, subject: string, text: string, replyTo: string): Promise<number | null> {
-  await getTransporter().sendMail({ from: env.MAIL_FROM, to, replyTo, subject, text });
+  await deliver({ from: env.MAIL_FROM, to, replyTo, subject, text });
   const sentToday = await countSent();
   logger.info({ to: to.replace(/^(.).*(@.*)$/, '$1•••$2'), sentToday }, 'mail.enquiry_reply_sent');
   return sentToday;

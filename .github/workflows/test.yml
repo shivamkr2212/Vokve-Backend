@@ -1,0 +1,37 @@
+name: Tests
+
+on:
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  # The throwaway Mongo and Redis the tests start, kept between runs.
+  MONGOMS_DOWNLOAD_DIR: ${{ github.workspace }}/.test-binaries/mongo
+  REDISMS_DOWNLOAD_DIR: ${{ github.workspace }}/.test-binaries/redis
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/cache@v4
+        with:
+          path: .test-binaries
+          key: test-binaries-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+          restore-keys: test-binaries-${{ runner.os }}-
+      - run: npm ci
+      - run: npm run typecheck
+        if: matrix.shard == 1
+      - run: npx vitest run --shard=${{ matrix.shard }}/4

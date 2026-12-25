@@ -208,3 +208,27 @@ deviceHealthSchema.index({ 'tracking.looksDead': 1, at: -1 });
 deviceHealthSchema.index({ 'clock.skewMs': 1 }, { sparse: true });
 deviceHealthSchema.index({ 'outbox.oldestQueuedAt': 1 }, { sparse: true });
 export const DeviceHealthModel = model('DeviceHealth', deviceHealthSchema);
+
+/** A week: long enough to compare a slow evening with the same evening last week. */
+const LATENCY_TTL_SECONDS = 8 * 24 * 60 * 60;
+
+/**
+ * How long the API took to answer (RULES P24): one row per route per ten
+ * minutes, its `b` a histogram — bucket index to count, against
+ * `LATENCY_BUCKETS_MS`. Written by `lib/latency.ts`, by every process.
+ */
+const apiLatencySchema = new Schema(
+  {
+    _id: { type: String, required: true }, // `${slot}|${route}`
+    at: { type: Date, required: true },
+    /** The method and the route's own pattern: `GET /shop/items/:id`. */
+    route: { type: String, required: true },
+    count: { type: Number, default: 0 },
+    errors: { type: Number, default: 0 },
+    maxMs: { type: Number, default: 0 },
+    b: { type: Schema.Types.Mixed, default: undefined },
+  },
+  { collection: 'api_latency', versionKey: false, suppressReservedKeysWarning: true },
+);
+apiLatencySchema.index({ at: 1 }, { expireAfterSeconds: LATENCY_TTL_SECONDS });
+export const ApiLatencyModel = model('ApiLatency', apiLatencySchema);

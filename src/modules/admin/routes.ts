@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { notificationPreferenceSchema } from '../../contracts/index.js';
 import { Errors } from '../../lib/errors.js';
 import { pageFields } from './paging.js';
+import { apiSpeed } from '../telemetry/latency.service.js';
 import { validate } from '../../middleware/validate.js';
 import { confirmFlag, dismissFlag, fraudCase, fraudQueue, rescoreDay } from './fraud.service.js';
 import {
@@ -434,6 +435,14 @@ const fleetQuery = z.object({ days: z.coerce.number().int().min(1).max(90).defau
 adminUsersRouter.get('/admin/health/fleet', validate('query', fleetQuery), async (req, res) => {
   const { days } = req.query as unknown as z.infer<typeof fleetQuery>;
   res.json(await fleetHealth(days));
+});
+
+const apiSpeedQuery = z.object({ hours: z.coerce.number().int().min(1).max(168).default(24) });
+
+/** How fast the API answers, by route, and which outside services are down (RULES P24, D13). */
+adminUsersRouter.get('/admin/health/api', validate('query', apiSpeedQuery), async (req, res) => {
+  const { hours } = req.query as unknown as z.infer<typeof apiSpeedQuery>;
+  res.json(await apiSpeed(hours));
 });
 
 const healthQuery = z.object({ errors: z.coerce.number().int().min(1).max(100).default(25) });

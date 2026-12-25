@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { unpinRetiredDefaults } from '../config/retired.js';
 import { raiseAlert } from '../lib/alerts.js';
+import { takeBackup } from '../lib/backup.js';
 import { purgeScheduledDeletions } from '../modules/account/service.js';
 import { nudgeStaleSyncs } from '../modules/activity/nudge.job.js';
 import { retryDueRefunds } from '../modules/commerce/refunds.service.js';
@@ -14,6 +15,7 @@ import { runAutomations } from '../modules/notifications/automations.service.js'
 import { flushDeferredPushes } from '../modules/notifications/service.js';
 import { warnStreaksAtRisk } from '../modules/streak/service.js';
 import { sweepFleetAlerts } from '../modules/telemetry/alerts.job.js';
+import { sweepLatency } from '../modules/telemetry/latency.service.js';
 import { auditCoins } from '../scripts/audit-coins.js';
 import { backfillStepSync } from '../scripts/backfill-step-sync.js';
 import { reconcileCoins, reconcileScope } from '../scripts/reconcile-coins.js';
@@ -75,13 +77,15 @@ export const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
 
 type Daily = { group: 'daily'; schedule: '0 0 * * *' };
 type Hourly = { group: 'hourly'; schedule: '0 * * * *' };
+/** The jobs that watch or copy the system. A group each: neither may wait on members' work, nor hold it up. */
+type Upkeep = { group: 'reminders'; schedule: '* * * * *' } | { group: 'watch'; schedule: '*/10 * * * *' } | { group: 'backup'; schedule: '30 21 * * *' };
 
 /** A built-in job's script, with the fields every one of them shares filled in. */
 function builtIn(
   spec: Omit<ScriptDefinition, 'params' | 'allowCustomJobs' | 'builtIn' | 'timeoutMs' | 'danger'> & {
     danger?: boolean;
     timeoutMs?: number;
-    job: (Daily | Hourly | { group: 'reminders'; schedule: '* * * * *' }) & { name: string; order: number };
+    job: (Daily | Hourly | Upkeep) & { name: string; order: number };
   },
 ): ScriptDefinition {
   const { job, ...rest } = spec;
@@ -247,6 +251,41 @@ export const SCRIPTS: readonly ScriptDefinition[] = [
     timeoutMs: 50_000,
     job: { group: 'reminders', schedule: '* * * * *', name: 'Hydration reminders', order: 1 },
     run: (_params, ctx) => sweepReminders(ctx.now),
+  }),
+
+  // ─── Upkeep ───────────────────────────────────────────────────────────────
+  builtIn({
+    key: 'api-speed-alerts',
+    label: 'API speed alerts',
+    description: 'Raises an alert when an API route is slow (p95) or failing.',
+    category: 'System',
+    timeoutMs: 60_000,
+    job: { group: 'watch', schedule: '*/10 * * * *', name: 'API speed alerts', order: 1 },
+    run: (_params, ctx) => sweepLatency(ctx.now),
+  }),
+  // 03:00 in India, when the fewest members are walking.
+  builtIn({
+    key: 'database-backup',
+    label: 'Back up the database',
+    description: 'Copies the whole database to the private backup bucket. Takes nothing until BACKUP_S3_BUCKET is set.',
+    category: 'System',
+    timeoutMs: 60 * 60_000,
+    job: { group: 'backup', schedule: '30 21 * * *', name: 'Database backup', order: 1 },
+    async run(_params, ctx) {
+      try {
+        return await takeBackup({ now: ctx.now, signal: ctx.signal, log: line => ctx.log(line) });
+      } catch (err) {
+        // Said out loud: a backup that quietly stopped is found on the day it is needed.
+        await raiseAlert({
+          key: 'backup.failed',
+          severity: 'critical',
+          title: 'The database backup failed',
+          lines: [err instanceof Error ? err.message.slice(0, 300) : String(err), 'The next one is tomorrow night; run it by hand from the panel once this is fixed.'],
+          path: '/dashboard/jobs',
+        });
+        throw err;
+      }
+    },
   }),
 
   // ─── Catalogue only ───────────────────────────────────────────────────────

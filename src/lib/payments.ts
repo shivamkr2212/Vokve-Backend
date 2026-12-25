@@ -1,5 +1,6 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { env } from '../config/env.js';
+import { Breaker, serverFailed } from './breaker.js';
 import { ApiError } from './errors.js';
 import { logger } from './logger.js';
 
@@ -167,6 +168,13 @@ export function paymentKeyId(): string | null {
  */
 const GATEWAY_TIMEOUT_MS = 10_000;
 
+/**
+ * A checkout is refused at once while the gateway is down (RULES D13).
+ * Refunds and lookups go through `observe`: they are always sent, because a
+ * refund has a fixed number of attempts and none may be spent on a guess.
+ */
+const gateway = new Breaker('razorpay');
+
 function razorpayAuth(): string {
   return `Basic ${Buffer.from(`${env.RAZORPAY_KEY_ID}:${env.RAZORPAY_KEY_SECRET}`).toString('base64')}`;
 }
@@ -177,14 +185,14 @@ export async function createGatewayOrder(input: { orderId: string; amountPaise: 
   }
   let res: Response;
   try {
-    res = await fetch('https://api.razorpay.com/v1/orders', {
+    res = await gateway.run(() => fetch('https://api.razorpay.com/v1/orders', {
       method: 'POST',
       headers: { authorization: razorpayAuth(), 'content-type': 'application/json' },
       // `method` locks the gateway order to the one the member picked, so the
       // sheet cannot be paid a way the order was not quoted for.
       body: JSON.stringify({ amount: input.amountPaise, currency: input.currency, receipt: input.orderId, notes: { orderId: input.orderId }, method: gatewayMethodHint(input.method) }),
       signal: AbortSignal.timeout(GATEWAY_TIMEOUT_MS),
-    });
+    }), serverFailed);
   } catch (err) {
     // Unreachable or too slow: the same answer as a refusal, so the order is
     // released rather than left waiting on a gateway order that may not exist.
@@ -230,12 +238,12 @@ export interface GatewayRefund {
 export async function refundGatewayPayment(input: { providerPaymentId: string; amountPaise: number }): Promise<GatewayRefund> {
   if (env.PAYMENT_PROVIDER === 'mock') return { status: 'refunded', error: null };
   try {
-    const res = await fetch(`https://api.razorpay.com/v1/payments/${encodeURIComponent(input.providerPaymentId)}/refund`, {
+    const res = await gateway.observe(() => fetch(`https://api.razorpay.com/v1/payments/${encodeURIComponent(input.providerPaymentId)}/refund`, {
       method: 'POST',
       headers: { authorization: razorpayAuth(), 'content-type': 'application/json' },
       body: JSON.stringify({ amount: input.amountPaise }),
       signal: AbortSignal.timeout(GATEWAY_TIMEOUT_MS),
-    });
+    }), serverFailed);
     if (!res.ok) {
       const body = await res.text().catch(() => '');
       logger.error({ status: res.status, paymentId: input.providerPaymentId, body }, 'payments.razorpay.refund_failed');
@@ -259,10 +267,10 @@ export async function refundGatewayPayment(input: { providerPaymentId: string; a
 export async function gatewayRefundedAmount(providerPaymentId: string): Promise<number | null> {
   if (env.PAYMENT_PROVIDER === 'mock') return null;
   try {
-    const res = await fetch(`https://api.razorpay.com/v1/payments/${encodeURIComponent(providerPaymentId)}`, {
+    const res = await gateway.observe(() => fetch(`https://api.razorpay.com/v1/payments/${encodeURIComponent(providerPaymentId)}`, {
       headers: { authorization: razorpayAuth() },
       signal: AbortSignal.timeout(GATEWAY_TIMEOUT_MS),
-    });
+    }), serverFailed);
     if (!res.ok) return null;
     const body = (await res.json()) as { amount_refunded?: unknown };
     return typeof body.amount_refunded === 'number' ? body.amount_refunded : null;
@@ -291,10 +299,10 @@ export interface CapturedPayment {
 export async function capturedPayments(providerOrderId: string): Promise<CapturedPayment[] | null> {
   if (env.PAYMENT_PROVIDER === 'mock') return [];
   try {
-    const res = await fetch(`https://api.razorpay.com/v1/orders/${encodeURIComponent(providerOrderId)}/payments`, {
+    const res = await gateway.observe(() => fetch(`https://api.razorpay.com/v1/orders/${encodeURIComponent(providerOrderId)}/payments`, {
       headers: { authorization: razorpayAuth() },
       signal: AbortSignal.timeout(GATEWAY_TIMEOUT_MS),
-    });
+    }), serverFailed);
     if (!res.ok) {
       logger.warn({ status: res.status, providerOrderId }, 'payments.razorpay.lookup_failed');
       return null;

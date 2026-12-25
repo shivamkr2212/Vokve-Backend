@@ -1,4 +1,3 @@
-import bcrypt from 'bcryptjs';
 import { z } from 'zod';
 import { env } from '../../config/env.js';
 import { getConfig } from '../../config/remote.js';
@@ -6,6 +5,7 @@ import { toCoins } from '../../lib/coins.js';
 import { ApiError, Errors } from '../../lib/errors.js';
 import { newId } from '../../lib/ids.js';
 import { logger } from '../../lib/logger.js';
+import { hashPassword, verifyPassword } from '../../lib/passwords.js';
 import { sniffImage } from '../../lib/storage.js';
 import {
   accountDeletionSchema,
@@ -417,14 +417,14 @@ export async function changePassword(
 ): Promise<{ ok: boolean; signedOutSessions: number }> {
   const user = await UserModel.findById(userId);
   if (!user || user.deletedAt) throw Errors.unauthorized();
-  const matches = await bcrypt.compare(body.currentPassword, user.passwordHash);
+  const matches = await verifyPassword(body.currentPassword, user.passwordHash);
   if (!matches) {
     throw new ApiError(422, 'PASSWORD_INCORRECT', 'That is not your current password.', { currentPassword: 'That is not your current password.' });
   }
-  if (await bcrypt.compare(body.newPassword, user.passwordHash)) {
+  if (await verifyPassword(body.newPassword, user.passwordHash)) {
     throw new ApiError(422, 'PASSWORD_UNCHANGED', 'Choose a password you have not used here before.', { newPassword: 'Choose a different password.' });
   }
-  user.passwordHash = await bcrypt.hash(body.newPassword, 12);
+  user.passwordHash = await hashPassword(body.newPassword);
   await user.save();
 
   const revoked = await RefreshTokenModel.updateMany(
