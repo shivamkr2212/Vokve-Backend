@@ -145,18 +145,28 @@ export async function sweepFleetAlerts(now = new Date()): Promise<AlertSweep> {
   // Only installs that are signed in and can be pushed: a signed-out phone
   // has no days of anybody's to send, and one with no token was never going
   // to be chased into sending them.
-  const pushable = await DeviceModel.countDocuments({
+  //
+  // And only phones that still talk to us (D-155): heard from inside the
+  // window, and again some time after the day they registered. A member who
+  // opened the app once and left is not a sync that broke, and members who
+  // leave only ever add up — counted, they kept this alarm ringing for good.
+  // Nor is a developer's emulator.
+  const window = new Date(now.getTime() - config.activity.maxAgeDays * 24 * HOUR_MS);
+  const talking = {
     revokedAt: null,
     'push.token': { $type: 'string' },
     counting: { $elemMatch: { to: null } },
-  });
+    'info.isEmulator': { $ne: true },
+    lastSeenAt: { $gte: window },
+    $expr: {
+      $gte: [{ $subtract: ['$lastSeenAt', '$firstSeenAt'] }, config.telemetry.problems.noUploadHours * HOUR_MS],
+    },
+  };
+  const pushable = await DeviceModel.countDocuments(talking);
 
   if (pushable >= rules.minInstalls) {
-    const window = new Date(now.getTime() - config.activity.maxAgeDays * 24 * HOUR_MS);
     const stale = await DeviceModel.countDocuments({
-      revokedAt: null,
-      'push.token': { $type: 'string' },
-      counting: { $elemMatch: { to: null } },
+      ...talking,
       $or: [{ 'stepSync.uploadedAt': null }, { 'stepSync.uploadedAt': { $lte: window } }],
     });
     const staleShare = share(stale, pushable);

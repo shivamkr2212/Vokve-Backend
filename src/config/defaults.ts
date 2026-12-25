@@ -913,7 +913,9 @@ export const CONFIG_DEFAULTS = {
       maxDailySteps: 45_000,
       /** Share of a day's steps the phone could not place in a minute before it reads as low confidence. */
       untimedShare: 0.5,
-      /** A15: external ÷ phone outside min–max flags; above `hard` the external count is not trusted. */
+      /** Steps the phone's own checks must doubt in a day before a person is asked about it; fewer are left out and noted (D-155). */
+      suspectMinSteps: 50,
+      /** A15: external ÷ phone outside min–max flags (below min, a watch only — D-155); above `hard` the external count is not trusted. */
       pedometerRatio: { min: 0.7, max: 1.3, hard: 2.0 },
       /**
        * A16: how a motion sample is read, and what a bad one costs (D-139).

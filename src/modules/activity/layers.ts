@@ -40,6 +40,7 @@ export const SHAKE_FLAG_KINDS: readonly string[] = ['shake_windows', 'motion_sha
  */
 
 export type Severity = 'hard' | 'soft' | 'info';
+const SEVERITY_RANK: Record<Severity, number> = { info: 0, soft: 1, hard: 2 };
 export type LayerName = 'L0' | 'L1' | 'L2' | 'L3' | 'L4' | 'L5' | 'L6';
 
 export interface DayFlag {
@@ -501,7 +502,14 @@ export function scoreDevice(
         decisions.get(candidate.source)!.status = 'not_counted';
         continue;
       }
-      if (r < ratio.min || r > ratio.max) {
+      if (r < ratio.min && !candidate.source.isWearable) {
+        // The same phone's count kept by another app, and it has less: Health
+        // Connect started later or missed a stretch. It claims nothing, and
+        // the phone's own count is the one that stands — a note (D-155). A
+        // *watch* with less is different: a shaken phone looks like that.
+        l3 = l3 ?? 100;
+        flag('L3', 'pedometer_mismatch', 'info', { packageName: candidate.source.packageName, ratio: round2(r) });
+      } else if (r < ratio.min || r > ratio.max) {
         l3 = Math.min(l3 ?? 100, 60);
         flag('L3', 'pedometer_mismatch', 'soft', { packageName: candidate.source.packageName, ratio: round2(r) });
       } else {
@@ -522,9 +530,10 @@ export function scoreDevice(
     const suspectShare = ev.suspectSteps / deviceSteps;
     l2 = Math.round(100 * (1 - Math.min(1, suspectShare)));
     // The steps the phone's own checks flagged are already off `phoneClean`:
-    // they cost themselves, however many, and the rest stands (D-145).
+    // they cost themselves, however many, and the rest stands (D-145). A
+    // handful — a phone put on its charger — is a note, not a case (D-155).
     if (ev.suspectSteps > 0) {
-      flag('L2', 'suspect_motion', 'soft', { suspectSteps: ev.suspectSteps, share: round2(suspectShare), strong: ev.checks.strong });
+      flag('L2', 'suspect_motion', ev.suspectSteps >= t.suspectMinSteps ? 'soft' : 'info', { suspectSteps: ev.suspectSteps, share: round2(suspectShare), strong: ev.checks.strong });
     }
     if (ev.minutes.status === 'enabled') {
       const untimedShare = ev.minutes.untimedSteps / deviceSteps;
@@ -835,7 +844,7 @@ export function unionPhones(inputs: DeviceInput[], scored: DeviceScore[], active
 export interface DayScore {
   best: DeviceScore;
   devices: DeviceScore[];
-  /** Every device's flags, once per kind. */
+  /** Every device's flags, once per kind: the worst of each. */
   flags: DayFlag[];
   displaySteps: number;
   /** What the day verified: the phones' union, or the best phone's own answer when that is more. */
@@ -857,20 +866,21 @@ export function scoreDay(devices: DeviceInput[], history: HistoryDay[], now: Dat
   const best = scored.reduce((a, b) =>
     b.verifiedSteps > a.verifiedSteps || (b.verifiedSteps === a.verifiedSteps && b.displaySteps > a.displaySteps) ? b : a,
   );
-  const seen = new Set<string>();
-  const flags: DayFlag[] = [];
+  // The worst of each kind, whichever source or phone it came from; the best
+  // phone's on a tie. The first seen used to be kept, so a note could stand
+  // in front of the same finding made in earnest (D-155).
+  const worst = new Map<string, DayFlag>();
   for (const device of [best, ...scored.filter(s => s !== best)]) {
     for (const f of device.flags) {
-      if (seen.has(f.kind)) continue;
-      seen.add(f.kind);
-      flags.push(f);
+      const kept = worst.get(f.kind);
+      if (!kept || SEVERITY_RANK[f.severity] > SEVERITY_RANK[kept.severity]) worst.set(f.kind, f);
     }
   }
   const union = unionPhones(devices, scored, config.activity.activeMinuteSteps);
   return {
     best,
     devices: scored,
-    flags,
+    flags: [...worst.values()],
     displaySteps: Math.max(union.phones, ...scored.map(s => s.displaySteps)),
     verifiedSteps: Math.max(union.verified, best.verifiedSteps),
     union,

@@ -1,3 +1,4 @@
+import type { PipelineStage } from 'mongoose';
 import { getConfig } from '../../config/remote.js';
 import { addDays, localDayOf } from '../../lib/dates.js';
 import { compareVersions } from '../../middleware/version.js';
@@ -210,17 +211,22 @@ export async function userProblems(userId: string, now = new Date()): Promise<Pr
 
     // ─── Health Connect, where a watch lives ──────────────────────────────
     const hc = report?.healthConnect as
-      | { availability?: string | null; canRead?: boolean; canWrite?: boolean }
+      | { availability?: string | null; canRead?: boolean; canWrite?: boolean; grantedReadTypes?: string[] }
       | undefined;
-    if (hc && hc.availability === 'installed' && hc.canRead === false) {
+    if (hc && cannotReadHealthStore(hc)) {
+      const store = device.platform === 'ios' ? 'Apple Health' : 'Health Connect';
+      const outdated = hc.availability === 'update_required';
       findings.push({
         ...base,
         code: 'health_connect_not_readable',
         severity: 'medium',
-        title: `${label} cannot read Health Connect`,
-        detail:
-          'Health Connect is installed but this app may not read from it, so a watch or another tracker on this phone counts for nothing here.',
-        fix: 'The step sources screen asks again; if it was refused twice, Android only allows it from Health Connect’s own settings.',
+        title: `${label} cannot read ${store}`,
+        detail: `${store} is on this phone but ${
+          outdated ? 'is too old for this app to use' : 'this app may not read steps from it'
+        }, so a watch or another tracker on this phone counts for nothing here.`,
+        fix: outdated
+          ? 'They have to update Health Connect from the Play Store; the step sources screen opens it.'
+          : `The step sources screen asks again; if it was refused before, it can only be allowed from ${store}’s own settings.`,
         since: iso(report?.at),
         evidence: { availability: hc.availability, canWrite: hc.canWrite ?? null },
       });
@@ -418,6 +424,18 @@ export async function userProblems(userId: string, now = new Date()): Promise<Pr
   };
 }
 
+/**
+ * What the tracker answers where a health store is on the phone. The other
+ * two — `not_installed`, `not_supported` — have nothing to read, so nothing
+ * is wrong. (This asked for `installed` until D-155, which no phone says.)
+ */
+const HEALTH_STORE_PRESENT = ['available', 'update_required'];
+
+/** Steps are what a watch is read for; a refused distance alone costs nothing. */
+function cannotReadHealthStore(hc: { availability?: string | null; canRead?: boolean; grantedReadTypes?: string[] }): boolean {
+  return HEALTH_STORE_PRESENT.includes(hc.availability ?? '') && hc.canRead === false && !hc.grantedReadTypes?.includes('steps');
+}
+
 // ─── The same questions, asked of everybody (RULES P18) ───────────────────
 
 export interface FleetReport {
@@ -502,7 +520,21 @@ export async function fleetHealth(days: number, now = new Date()): Promise<Fleet
   const quietBefore = new Date(now.getTime() - config.telemetry.problems.noUploadHours * HOUR_MS);
   const staleBefore = new Date(now.getTime() - config.telemetry.health.staleHours * HOUR_MS);
   const since = new Date(now.getTime() - days * 24 * HOUR_MS);
-  const signedIn = { revokedAt: null, counting: { $elemMatch: { to: null } } };
+  // A developer's emulator is not a member's phone (D-155).
+  const phones = { revokedAt: null, 'info.isEmulator': { $ne: true } };
+  const signedIn = { ...phones, counting: { $elemMatch: { to: null } } };
+  /**
+   * A phone's last report on itself outlives its sign-out, so the reports
+   * are reached from the installs signed in now rather than read whole:
+   * phones long gone were being counted as gone quiet (D-155).
+   */
+  const reportOf = (from: string): PipelineStage[] => [
+    { $match: signedIn },
+    { $project: { report: { $concat: ['$userId', ':', '$_id'] } } },
+    { $lookup: { from, localField: 'report', foreignField: '_id', as: 'report' } },
+    { $unwind: '$report' },
+    { $replaceRoot: { newRoot: '$report' } },
+  ];
 
   const [
     total,
@@ -510,8 +542,6 @@ export async function fleetHealth(days: number, now = new Date()): Promise<Fleet
     reportingSteps,
     quiet,
     noToken,
-    reportingHealth,
-    healthStale,
     byManufacturer,
     installsByVersion,
     errorsByVersion,
@@ -519,17 +549,17 @@ export async function fleetHealth(days: number, now = new Date()): Promise<Fleet
     permissionProblems,
     healthProblems,
   ] = await Promise.all([
-    DeviceModel.countDocuments({ revokedAt: null }),
+    DeviceModel.countDocuments(phones),
     DeviceModel.countDocuments(signedIn),
     DeviceModel.countDocuments({ ...signedIn, 'stepSync.uploadedAt': { $ne: null } }),
     DeviceModel.countDocuments({
       ...signedIn,
       $or: [{ 'stepSync.uploadedAt': null }, { 'stepSync.uploadedAt': { $lte: quietBefore } }],
     }),
-    DeviceModel.countDocuments({ ...signedIn, 'push.token': { $exists: false } }),
-    DeviceHealthModel.countDocuments({ at: { $gt: staleBefore } }),
-    DeviceHealthModel.countDocuments({ at: { $lte: staleBefore } }),
-    DeviceHealthModel.aggregate<{ _id: string | null; installs: number; serviceDead: number; batteryRestricted: number }>([
+    // Missing or null: a sign-out leaves null behind.
+    DeviceModel.countDocuments({ ...signedIn, 'push.token': null }),
+    DeviceModel.aggregate<{ _id: string | null; installs: number; serviceDead: number; batteryRestricted: number }>([
+      ...reportOf(DeviceHealthModel.collection.name),
       {
         $group: {
           _id: '$tracking.manufacturer',
@@ -603,25 +633,51 @@ export async function fleetHealth(days: number, now = new Date()): Promise<Fleet
       },
       // A fault twenty people hit matters more than one somebody hit twenty
       // times, so the account count sorts before the occurrences.
-      { $sort: { fatal: -1, occurrences: -1 } },
+      { $addFields: { accounts: { $size: '$users' } } },
+      { $sort: { fatal: -1, accounts: -1, occurrences: -1 } },
       { $limit: 25 },
     ]),
-    DevicePermissionsModel.aggregate<{ _id: string; installs: number }>([
+    DeviceModel.aggregate<{ _id: string; installs: number }>([
+      ...reportOf(DevicePermissionsModel.collection.name),
       { $unwind: '$permissions' },
       { $match: { 'permissions.state': { $in: ['denied', 'blocked'] } } },
       { $group: { _id: '$permissions.key', installs: { $sum: 1 } } },
     ]),
-    DeviceHealthModel.aggregate<{ _id: null; serviceDead: number; batteryRestricted: number; syncFailing: number; healthConnectBlind: number }>([
+    DeviceModel.aggregate<{
+      _id: null;
+      reporting: number;
+      stale: number;
+      serviceDead: number;
+      batteryRestricted: number;
+      syncFailing: number;
+      healthConnectBlind: number;
+    }>([
+      ...reportOf(DeviceHealthModel.collection.name),
       {
         $group: {
           _id: null,
+          reporting: { $sum: { $cond: [{ $gt: ['$at', staleBefore] }, 1, 0] } },
+          stale: { $sum: { $cond: [{ $lte: ['$at', staleBefore] }, 1, 0] } },
           serviceDead: { $sum: { $cond: ['$tracking.looksDead', 1, 0] } },
           batteryRestricted: {
             $sum: { $cond: [{ $and: ['$tracking.batteryOptimizationEnabled', '$tracking.aggressiveOem'] }, 1, 0] },
           },
           syncFailing: { $sum: { $cond: [{ $eq: ['$sync.status', 'failed'] }, 1, 0] } },
           healthConnectBlind: {
-            $sum: { $cond: [{ $and: [{ $eq: ['$healthConnect.availability', 'installed'] }, { $eq: ['$healthConnect.canRead', false] }] }, 1, 0] },
+            // `cannotReadHealthStore`, in the database's words.
+            $sum: {
+              $cond: [
+                {
+                  $and: [
+                    { $in: ['$healthConnect.availability', HEALTH_STORE_PRESENT] },
+                    { $eq: ['$healthConnect.canRead', false] },
+                    { $not: [{ $in: ['steps', { $ifNull: ['$healthConnect.grantedReadTypes', []] }] }] },
+                  ],
+                },
+                1,
+                0,
+              ],
+            },
           },
         },
       },
@@ -629,6 +685,8 @@ export async function fleetHealth(days: number, now = new Date()): Promise<Fleet
   ]);
 
   const health = healthProblems[0];
+  const reportingHealth = health?.reporting ?? 0;
+  const healthStale = health?.stale ?? 0;
   const permissionOf = new Map(permissionProblems.map(row => [row._id, row.installs]));
   const problems = [
     { code: 'steps_not_uploading', installs: quiet },

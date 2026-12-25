@@ -247,7 +247,7 @@ describe('telemetry: whether the phone is working (RULES P17)', () => {
       aggressiveOem: true,
       manufacturer: 'Xiaomi',
     },
-    healthConnect: { availability: 'installed', canRead: false, canWrite: false, grantedReadTypes: [] },
+    healthConnect: { availability: 'available', canRead: false, canWrite: false, grantedReadTypes: [] },
     sync: { status: 'failed', lastSyncedAt: null, queued: 3, error: 'No connection.', todaySteps: 4120 },
   };
 
@@ -351,7 +351,7 @@ describe('telemetry: the diagnosis, in words (RULES P18)', () => {
       aggressiveOem: true,
       manufacturer: 'Xiaomi',
     },
-    healthConnect: { availability: 'installed', canRead: false, canWrite: false },
+    healthConnect: { availability: 'available', canRead: false, canWrite: false },
     sync: { status: 'failed', lastSyncedAt: null, queued: 3, error: 'No connection.', todaySteps: 4120 },
   };
 
@@ -516,6 +516,54 @@ describe('telemetry: the fleet (RULES P18)', () => {
       appVersions: ['1.0.0'],
     });
     expect(res.body.byAppVersion[0]).toMatchObject({ appVersion: '1.0.0', installs: 2, fatalGroups: 2 });
+  });
+
+  it('counts phones that cannot read Health Connect, in the words the phones use (D-155)', async () => {
+    const say = async (healthConnect: Record<string, unknown>) => {
+      const s = await signUpAndRegister();
+      expect((await request(app).put('/v1/me/device-health').set(authed(s)).send({ healthConnect })).status).toBeLessThan(300);
+      return s;
+    };
+    const refused = await say({ availability: 'available', canRead: false, grantedReadTypes: [] });
+    const old = await say({ availability: 'update_required', canRead: false });
+    // Steps allowed and distance not; a phone with none to read; one that reads.
+    await say({ availability: 'available', canRead: false, grantedReadTypes: ['steps'] });
+    await say({ availability: 'not_supported', canRead: false });
+    await say({ availability: 'available', canRead: true, grantedReadTypes: ['steps', 'distance'] });
+
+    const res = await request(app).get('/v1/admin/health/fleet').set(ADMIN);
+    expect(res.body.problems.find((p: { code: string }) => p.code === 'health_connect_not_readable')?.installs).toBe(2);
+
+    const finding = async (s: { userId: string }) =>
+      (await request(app).get(`/v1/admin/users/${s.userId}/problems`).set(ADMIN)).body.findings
+        .find((f: { code: string }) => f.code === 'health_connect_not_readable');
+    expect((await finding(refused)).fix).toContain('asks again');
+    expect((await finding(old)).fix).toContain('update Health Connect');
+  });
+
+  it('leaves out signed-out phones and emulators, and ranks a fault by the members it hit (D-155)', async () => {
+    const at = new Date().toISOString();
+    const stale = { at: new Date(Date.now() - 10 * 86_400_000) };
+    const [here, gone, emulator] = [await signUpAndRegister(), await signUpAndRegister(), await signUpAndRegister()];
+    for (const s of [here, gone, emulator]) {
+      await request(app).put('/v1/me/device-health').set(authed(s)).send({ tracking: { looksDead: true, manufacturer: 'Xiaomi' } });
+      await DeviceHealthModel.updateOne({ deviceId: s.deviceId }, { $set: stale });
+    }
+    const loud = { kind: 'js', name: 'Loud', message: 'one phone, many times', fatal: false, at };
+    const wide = { kind: 'js', name: 'Wide', message: 'two members, once each', fatal: false, at };
+    await request(app).post('/v1/me/errors').set(authed(here)).send({ errors: [loud, loud, loud, loud, loud, wide] });
+    await request(app).post('/v1/me/errors').set(authed(gone)).send({ errors: [wide] });
+
+    await request(app).post('/v1/auth/sign-out').set(authed(gone));
+    await DeviceModel.updateOne({ _id: emulator.deviceId }, { $set: { 'info.isEmulator': true } });
+
+    const { body } = await request(app).get('/v1/admin/health/fleet').set(ADMIN);
+    expect(body.installs).toMatchObject({ total: 2, signedIn: 1, quiet: 1, reportingHealth: 0, healthStale: 1 });
+    const installs = (code: string) => body.problems.find((p: { code: string }) => p.code === code)?.installs;
+    expect(installs('tracking_service_dead')).toBe(1);
+    expect(installs('no_push_token')).toBe(1);
+    expect(body.byManufacturer).toEqual([{ manufacturer: 'Xiaomi', installs: 1, serviceDead: 1, batteryRestricted: 0 }]);
+    expect(body.topErrors.map((e: { name: string }) => e.name)).toEqual(['Wide', 'Loud']);
   });
 
   it('answers the admin key alone', async () => {

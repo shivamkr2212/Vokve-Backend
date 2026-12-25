@@ -261,6 +261,21 @@ describe('step ingest: the fraud layers (RULES A14–A20, shadow mode)', () => {
       .toMatchObject({ layer: 'L3', details: { hard: true } });
   });
 
+  it('another app on the same phone with fewer steps is a note; a watch with fewer is still a question (D-155)', async () => {
+    const own = { ...watch(400), packageName: 'com.android.healthconnect.phone.abc', appName: 'Phone', kind: 'phone', isWearable: false, trustedWearable: false, isPlatform: true };
+    const severity = async (sources: unknown[]) => {
+      const { session, key } = await attested();
+      const res = await post(session, await snapshotFor(session, key, { deviceSteps: 5000, sources }));
+      expect(res.body.day).toMatchObject({ verifiedSteps: 5000, verified: true });
+      return (await FraudFlagModel.findOne({ userId: session.userId, kind: 'pedometer_mismatch' }).lean())?.severity;
+    };
+    expect(await severity([own])).toBe('info');
+    expect(await severity([watch(400)])).toBe('soft');
+    // Both on one day: the worse of the two is the one kept, whatever the order.
+    expect(await severity([watch(400), own])).toBe('soft');
+    expect(await severity([own, watch(400)])).toBe('soft');
+  });
+
   it('a phone shaken through most of the day loses the shaken minutes, not the day (D-145); an emulator is a hard reject', async () => {
     const shaken = await attested();
     const shake = { hz: 4.2, variance: 30, steps: 200 };

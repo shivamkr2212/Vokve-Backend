@@ -4,7 +4,7 @@ import { Errors } from '../../lib/errors.js';
 import { newId } from '../../lib/ids.js';
 import { compareVersions } from '../../middleware/version.js';
 import { AuditLogModel } from '../platform/models.js';
-import { RefreshTokenModel } from '../identity/models.js';
+import { RefreshTokenModel, UserModel } from '../identity/models.js';
 import { countingAfter, recordAbandonedInstalls, recordSessionEnd } from '../identity/sessionEnds.service.js';
 import { DeviceModel } from './models.js';
 import { getKV } from '../../db/redis.js';
@@ -58,8 +58,9 @@ export async function registerDevice(userId: string, body: RegisterDeviceBody, r
     }
   }
 
-  const active = await DeviceModel.countDocuments({ userId, revokedAt: null, installId: { $ne: body.installId } });
-  if (active >= config.devices.maxPerAccount) {
+  const vendorId = phoneIdOf(body.vendorId);
+  const active = await otherPhonesInUse(userId, body.installId, vendorId);
+  if (active >= config.devices.maxPerAccount && !(await isTester(userId))) {
     // A launch on a phone already signed in ends its session on this, and a
     // sign-in is refused by it: either way "why can't they get in" (D-146).
     const known = await DeviceModel.findOne({ userId, installId: body.installId }, { _id: 1 }).lean();
@@ -125,6 +126,9 @@ export async function registerDevice(userId: string, body: RegisterDeviceBody, r
       { platform: body.platform, appVersion: body.profile.app.version });
   }
 
+  // Whatever this phone had before this install is gone from it (D-155).
+  if (vendorId) await retireOldInstalls(userId, device._id, vendorId, now);
+
   // Bind the session that made this call to the device (RULES DV7).
   if (refreshTokenHash) {
     // Only this member's own token: the hash alone would bind anybody's.
@@ -154,6 +158,59 @@ export async function registerDevice(userId: string, body: RegisterDeviceBody, r
     mustUpgrade: compareVersions(body.profile.app.version, min) < 0,
     minVersion: min,
   };
+}
+
+/** The phone behind an install, or null where the OS would not say (`getUniqueId` answers "unknown"). */
+const phoneIdOf = (vendorId: string | null | undefined): string | null =>
+  vendorId && vendorId !== 'unknown' ? vendorId : null;
+
+/**
+ * How many other phones this account is in use on (RULES DV8, D-155).
+ *
+ * Phones, not rows: a sign-out leaves its row for the member's device list
+ * and a reinstall adds a second one for the same phone, and counting those
+ * filled the limit with phones nobody was signed in on. A row that never
+ * kept counting periods (before D-56) cannot say it signed out, so it counts.
+ */
+async function otherPhonesInUse(userId: string, installId: string, vendorId: string | null): Promise<number> {
+  const installs = await DeviceModel.find(
+    {
+      userId,
+      revokedAt: null,
+      installId: { $ne: installId },
+      $or: [{ counting: { $elemMatch: { to: null } } }, { 'counting.0': { $exists: false } }],
+    },
+    { vendorId: 1 },
+  ).lean();
+  const phones = new Set(installs.map(install => phoneIdOf(install.vendorId) ?? install._id));
+  if (vendorId) phones.delete(vendorId);
+  return phones.size;
+}
+
+/**
+ * Testers are not held to the limit (D-155): a store's reviewers sign in to
+ * one account on a new phone every review and never sign out of the last.
+ */
+async function isTester(userId: string): Promise<boolean> {
+  return (await UserModel.exists({ _id: userId, 'flags.tester': true })) !== null;
+}
+
+/**
+ * Closes what an earlier install on this same phone left open (D-155). Its
+ * data went with it, so it can neither count nor sync again; left open, it
+ * read as a signed-in phone that had stopped reporting, and was pushed,
+ * alarmed on and counted against the limit. Not revoked: should it ever
+ * come back, its next registration opens it again.
+ */
+async function retireOldInstalls(userId: string, deviceId: string, vendorId: string, at: Date): Promise<void> {
+  const old = await DeviceModel.find(
+    { userId, vendorId, _id: { $ne: deviceId }, revokedAt: null, counting: { $elemMatch: { to: null } } },
+    { _id: 1 },
+  ).lean();
+  for (const install of old) {
+    await stopCounting(userId, { deviceId: install._id }, at);
+    await clearPushToken(userId, install._id);
+  }
 }
 
 export async function listDevices(userId: string) {

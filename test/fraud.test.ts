@@ -99,6 +99,11 @@ describe('fraud: a count no body produced (RULES A24)', () => {
     const day = await ActivityDailyModel.findById(`${session.userId}:${date}`).lean();
     expect(day?.hardRejects).toEqual([]);
     expect(await flagsOn(session.userId, date)).toContain('suspect_motion:soft');
+    // A handful is left out all the same, and is nobody's case (D-155).
+    const few = await attested();
+    const charger = await send(few.session, few.key, { deviceSteps: 6_400, suspectSteps: 8 });
+    expect(charger.res.body.day).toMatchObject({ verifiedSteps: 6_392, verified: true });
+    expect(await flagsOn(few.session.userId, charger.date)).toContain('suspect_motion:info');
   });
 
   it('a brisk walk at a human cadence is not touched', async () => {

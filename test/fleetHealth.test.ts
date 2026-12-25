@@ -169,4 +169,37 @@ describe('the hourly read of whether the app works for everybody', () => {
     );
     raise.mockRestore();
   });
+
+  describe('steps that stopped arriving (D-155)', () => {
+    const DAY = 86_400_000;
+    const ago = (days: number) => new Date(Date.now() - days * DAY);
+    const phones = (userId: string, name: string, count: number, row: Record<string, unknown>) =>
+      DeviceModel.insertMany(Array.from({ length: count }, (_, i) => ({
+        _id: `${name}-${i}`, userId, installId: `${name}-install-${i}`, platform: 'android',
+        push: { token: `${name}-tok-${i}` }, counting: [{ from: ago(60), to: null }], firstSeenAt: ago(60), ...row,
+      })));
+    const staleAlarms = async () => {
+      const raise = vi.spyOn(alerts, 'raiseAlert').mockResolvedValue(true);
+      await sweepFleetAlerts();
+      const keys = raise.mock.calls.map(([alert]) => alert.key);
+      raise.mockRestore();
+      return keys.filter(key => key === 'telemetry.stale_sync').length;
+    };
+
+    it('wakes somebody when phones still talk to us and send no steps', async () => {
+      const { userId } = await signUpAndRegister();
+      await phones(userId, 'fine', 20, { lastSeenAt: ago(0), stepSync: { uploadedAt: ago(0) } });
+      await phones(userId, 'broken', 10, { lastSeenAt: ago(0), stepSync: { uploadedAt: ago(30) } });
+      expect(await staleAlarms()).toBe(1);
+    });
+
+    it('is not kept ringing by members who left, one-time visitors or emulators', async () => {
+      const { userId } = await signUpAndRegister();
+      await phones(userId, 'fine', 30, { lastSeenAt: ago(0), stepSync: { uploadedAt: ago(0) } });
+      await phones(userId, 'left', 30, { lastSeenAt: ago(40), stepSync: { uploadedAt: ago(40) } });
+      await phones(userId, 'visitor', 30, { firstSeenAt: ago(5), lastSeenAt: ago(5) });
+      await phones(userId, 'emulator', 30, { lastSeenAt: ago(0), info: { isEmulator: true } });
+      expect(await staleAlarms()).toBe(0);
+    });
+  });
 });
