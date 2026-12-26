@@ -240,6 +240,19 @@ const envSchema = z.object({
   OPS_EMAIL: unsetWhenBlank(z.string().email()),
 
   /**
+   * WhatsApp for the team's new-order messages (RULES R30), through Meta's
+   * Cloud API: a permanent (system user) token with
+   * `whatsapp_business_messaging`, and the id — not the number — of the
+   * phone number it sends from. Who it goes to is chosen in the panel. Unset
+   * means no WhatsApp; Telegram and email do not depend on it.
+   */
+  WHATSAPP_ACCESS_TOKEN: unsetWhenBlank(z.string().min(20)),
+  WHATSAPP_PHONE_NUMBER_ID: unsetWhenBlank(z.string().regex(/^\d{5,}$/, 'the phone number id from Meta, digits only')),
+  /** The approved template's name and language, where they differ from the ones the panel suggests. */
+  WHATSAPP_ORDER_TEMPLATE: blankIsDefault(z.string().regex(/^[a-z0-9_]+$/), 'new_order_alert'),
+  WHATSAPP_TEMPLATE_LANGUAGE: blankIsDefault(z.string().min(2), 'en'),
+
+  /**
    * Where catalogue images live (RULES R18).
    *
    * Member avatars are kept in Mongo as bytes, which is fine for one small

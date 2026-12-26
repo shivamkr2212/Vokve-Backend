@@ -346,6 +346,20 @@ const paymentSchema = new Schema(
   { _id: false },
 );
 
+/** Who is still to be told an order was placed (RULES R30, `orderNews.service.ts`). */
+const orderNewsSchema = new Schema(
+  {
+    /** Who has been sent it: ids of `order_alert_recipients`, the buyer's among them. */
+    sent: { type: [String], default: [] },
+    /** Whose address turned it down for good. */
+    refused: { type: [String], default: [] },
+    attempts: { type: Number, default: 0 },
+    /** When it is due to be sent; null once there is nothing left to send. */
+    nextAttemptAt: { type: Date, default: null },
+  },
+  { _id: false },
+);
+
 /**
  * An order and its history in one document (ARCHITECTURE §6): the items and
  * the address are snapshots, so a catalogue edit or a deleted address never
@@ -419,9 +433,13 @@ const orderSchema = new Schema(
      * finds it rather than placing a second one (RULES R2).
      */
     idempotencyKey: { type: String, default: null },
+    /** Set when it becomes `placed`; absent before that, and on orders from before R30, which are never announced. */
+    news: { type: orderNewsSchema, default: undefined },
   },
   { timestamps: true, collection: 'orders' },
 );
+// The news still to go out: a handful of rows, whatever the size of the order book.
+orderSchema.index({ 'news.nextAttemptAt': 1 }, { partialFilterExpression: { 'news.nextAttemptAt': { $type: 'date' } } });
 orderSchema.index({ userId: 1, idempotencyKey: 1 }, { unique: true, partialFilterExpression: { idempotencyKey: { $type: 'string' } } });
 orderSchema.index({ userId: 1, placedAt: -1 });
 // Support looks an order up by the number a member reads out — and two

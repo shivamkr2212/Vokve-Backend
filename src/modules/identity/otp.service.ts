@@ -141,7 +141,7 @@ async function deliver(channel: 'sms' | 'email', target: string, code: string, p
       }, 'mail.failed');
       // Awaited, not fired and forgotten: on a serverless host the instance
       // can be frozen the moment the 503 goes out (RULES P20).
-      await alertMailFailure(error, purpose);
+      await alertMailFailure(error, `A ${purpose} code`);
       throw new ApiError(503, 'EMAIL_UNAVAILABLE', 'We could not send the email right now. Please try again in a moment.');
     }
     await warnIfNearMailLimit(sentToday);

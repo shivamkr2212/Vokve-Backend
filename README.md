@@ -127,6 +127,10 @@ Set up once:
 2. **Uptime monitor**: UptimeRobot or Better Stack (both free) → HTTP monitor on `https://<api host>/v1/health`, alert on any status other than 200, to the same phone.
 3. **`REDIS_URL` in production.** Without it each serverless instance keeps its own cooldowns and its own mail count, so an alarm can repeat and the 80% warning can come late.
 
+**Who is told of a new order is set in the panel** (Order alerts, RULES R30): emails, Telegram chats and WhatsApp numbers, up to 10 of each. This Telegram chat and `OPS_EMAIL` are on that list from the start and can be switched off there without stopping the alarms. Every message carries the customer's phone and home address, so keep the list to staff. The page also sets which mailbox order emails come from, its password sealed in the database with a key from `JWT_SECRET` (rotate with `JWT_SECRET_PREVIOUS` set, or type it again). While none is set they go from `SMTP_*`, and each email on the list, like the buyer's receipt, is one more per order from that account's daily limit. What could not be sent is tried again every few minutes for about a day (`order-news` job).
+
+**WhatsApp for new orders** needs, once: a WhatsApp Business account in Meta Business with a phone number on the Cloud API; the message template the panel shows (Order alerts → How to connect WhatsApp), approved as Utility; and a system user with access to that account, whose non-expiring token has `whatsapp_business_messaging`. Put the token in `WHATSAPP_ACCESS_TOKEN` and the number's *id* (not the number) in `WHATSAPP_PHONE_NUMBER_ID`, restart, and send a test from the page. If the template was approved under another name or language, set `WHATSAPP_ORDER_TEMPLATE` / `WHATSAPP_TEMPLATE_LANGUAGE`. Meta bills each message.
+
 The boot banner prints `Alerts:` and `Mail limit:`; in production it warns when email is the only channel.
 
 ## Steps (Phase 2 — shadow mode)

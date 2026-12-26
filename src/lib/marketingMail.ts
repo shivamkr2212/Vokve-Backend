@@ -2,6 +2,7 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 import nodemailer, { type Transporter } from 'nodemailer';
 import { env } from '../config/env.js';
 import { getKV } from '../db/redis.js';
+import { escapeHtml } from './html.js';
 import { logger } from './logger.js';
 
 /**
@@ -73,9 +74,6 @@ export function unsubscribeSignatureValid(userId: string, token: string): boolea
 }
 
 // ─── The letter ────────────────────────────────────────────────────────────
-
-const escapeHtml = (text: string): string =>
-  text.replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]!);
 
 export interface CampaignEmail {
   to: string;

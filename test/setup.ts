@@ -77,6 +77,9 @@ process.env.OPS_TELEGRAM_BOT_TOKEN = '';
 process.env.OPS_TELEGRAM_CHAT_ID = '';
 process.env.OPS_WEBHOOK_URL = '';
 process.env.OPS_EMAIL = '';
+// Nor to WhatsApp, for the same reason: `orderAlerts.test.ts` sets its own.
+process.env.WHATSAPP_ACCESS_TOKEN = '';
+process.env.WHATSAPP_PHONE_NUMBER_ID = '';
 
 beforeAll(async () => {
   // One database for the whole run, started by `globalSetup.ts`: files run
@@ -95,6 +98,10 @@ beforeAll(async () => {
 });
 
 afterEach(async () => {
+  // The news of an order goes out after its request is answered (RULES R30):
+  // let it end here rather than in the next test.
+  const { backgroundSettled } = await import('../src/lib/background.js');
+  await backgroundSettled();
   // Counts a test left waiting (D-143) are written before the wipe, onto rows
   // about to go — never onto the next test's seeded row of the same id.
   const { flushCounters } = await import('../src/lib/counters.js');

@@ -2,7 +2,9 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:
 import { env } from '../../config/env.js';
 
 /**
- * Authenticator secrets, encrypted at rest (AES-256-GCM).
+ * Authenticator secrets, encrypted at rest (AES-256-GCM) — and the password
+ * of the mailbox orders are sent from (RULES R30), which is the same case:
+ * the server has to use it, so it cannot be hashed.
  *
  * A TOTP secret is a second password that cannot be hashed — the server has
  * to compute codes from it — so a copy of the database would otherwise be a

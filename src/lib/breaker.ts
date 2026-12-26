@@ -103,7 +103,7 @@ export class Breaker {
     for (const listener of openListeners) listener(this.name, reason);
   }
 
-  /** For tests: closed, with nothing counted. */
+  /** Closed, with nothing counted: for tests, and for a service that has just been set up again. */
   reset(): void {
     this.inARow = 0;
     this.openedAt = null;

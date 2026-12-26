@@ -5,6 +5,7 @@ import { API_QUERY_TIMEOUT_MS, connectMongo, disconnectMongo } from './db/mongo.
 import { getKV } from './db/redis.js';
 import { closeCronQueue, cronQueueConfigured, prepareSchedules } from './jobs/queue.js';
 import { alertOnOpenBreakers } from './lib/breakerAlerts.js';
+import { backgroundSettled } from './lib/background.js';
 import { flushCounters, startCounterFlush } from './lib/counters.js';
 import { flushLatency, startLatencyFlush } from './lib/latency.js';
 import { logger, logListening } from './lib/logger.js';
@@ -139,8 +140,9 @@ async function main() {
     ]);
     await flush();
     // The requests already here are answered before the database goes. Until
-    // this, a checkout caught by a deploy was cut off half way.
-    await Promise.race([drained, new Promise(resolve => setTimeout(resolve, DRAIN_MS).unref())]);
+    // this, a checkout caught by a deploy was cut off half way. Then the
+    // news of the orders they placed; what does not make it, the sweep sends.
+    await Promise.race([drained.then(backgroundSettled), new Promise(resolve => setTimeout(resolve, DRAIN_MS).unref())]);
     await closeCronQueue();
     await flush();
     await stopTracing();

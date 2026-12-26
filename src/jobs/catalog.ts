@@ -4,6 +4,7 @@ import { raiseAlert } from '../lib/alerts.js';
 import { takeBackup } from '../lib/backup.js';
 import { purgeScheduledDeletions } from '../modules/account/service.js';
 import { nudgeStaleSyncs } from '../modules/activity/nudge.job.js';
+import { announceDueOrders } from '../modules/commerce/orderNews.service.js';
 import { retryDueRefunds } from '../modules/commerce/refunds.service.js';
 import { expireUnpaidOrders } from '../modules/commerce/service.js';
 import { sweepWishlistGoals } from '../modules/commerce/wishlistGoals.service.js';
@@ -77,8 +78,8 @@ export const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
 
 type Daily = { group: 'daily'; schedule: '0 0 * * *' };
 type Hourly = { group: 'hourly'; schedule: '0 * * * *' };
-/** The jobs that watch or copy the system. A group each: neither may wait on members' work, nor hold it up. */
-type Upkeep = { group: 'reminders'; schedule: '* * * * *' } | { group: 'watch'; schedule: '*/10 * * * *' } | { group: 'backup'; schedule: '30 21 * * *' };
+/** The jobs on a clock of their own. A group each: none may wait on another's work, nor hold it up. */
+type Upkeep = { group: 'reminders'; schedule: '* * * * *' } | { group: 'orders'; schedule: '*/5 * * * *' } | { group: 'watch'; schedule: '*/10 * * * *' } | { group: 'backup'; schedule: '30 21 * * *' };
 
 /** A built-in job's script, with the fields every one of them shares filled in. */
 function builtIn(
@@ -251,6 +252,19 @@ export const SCRIPTS: readonly ScriptDefinition[] = [
     timeoutMs: 50_000,
     job: { group: 'reminders', schedule: '* * * * *', name: 'Hydration reminders', order: 1 },
     run: (_params, ctx) => sweepReminders(ctx.now),
+  }),
+
+  // ─── Every five minutes ───────────────────────────────────────────────────
+  // The news of an order goes out as it is placed; this sends what did not
+  // get through then (RULES R30). Hourly would be too late to be told of one.
+  builtIn({
+    key: 'order-news',
+    label: 'Send missed order alerts',
+    description: 'Sends the new-order messages (to the team, and the receipt to the buyer) that did not go through when the order was placed.',
+    category: 'Commerce',
+    timeoutMs: 4 * 60_000,
+    job: { group: 'orders', schedule: '*/5 * * * *', name: 'Order alerts', order: 1 },
+    run: (_params, ctx) => announceDueOrders(ctx.now),
   }),
 
   // ─── Upkeep ───────────────────────────────────────────────────────────────

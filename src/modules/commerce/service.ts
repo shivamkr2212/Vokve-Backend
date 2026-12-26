@@ -69,6 +69,7 @@ import {
   AddressModel, CartModel, CouponModel, CouponUsageModel, DeliveryPreferencesModel, OrderModel, OrderNumberDayModel, ReviewModel, ShopInventoryModel,
   ShopItemModel, WishlistModel,
 } from './models.js';
+import { announceOrderSoon, newsDue } from './orderNews.service.js';
 import { attemptRefund, queueRefund, type RefundOutcome } from './refunds.service.js';
 import { departmentOfShelf, ensureShelves, listDepartmentRows, listedOn, placementsOf } from './shelves.js';
 import { blockedIdsOf } from '../account/blocks.service.js';
@@ -2204,6 +2205,8 @@ export async function checkout(input: CheckoutInput): Promise<CheckoutResult> {
       addressSnapshot: snapshot, addressId: address._id, placedAt: now, ledgerId,
       idempotencyKey: input.idempotencyKey ?? null,
       events: [{ from: null, to: status, actor: 'user', at: now }],
+      // One still to be paid for is not an order yet: it is announced when it is.
+      ...(pending ? {} : { news: newsDue(now) }),
     }], { session });
     if (input.fromCart) {
       await CartModel.updateOne({ _id: input.userId }, { $set: { lines: [], couponCode: null } }, { session });
@@ -2249,6 +2252,7 @@ export async function checkout(input: CheckoutInput): Promise<CheckoutResult> {
   if (pending) {
     payment = await openGatewayOrder(result.order);
   } else {
+    announceOrderSoon(orderId);
     await notifyOrder({ userId: input.userId, delivery }, {
       title: 'Order placed',
       message: `${title} is on its way to ${snapshot.name}. ${q.coinsApplied} coins were used.`,
@@ -2312,13 +2316,14 @@ async function settleCapturedPayment(
   const claimed = (await OrderModel.findOneAndUpdate(
     { _id: orderId, userId, status: 'pending_payment', 'payment.status': 'pending' },
     {
-      $set: { status: 'placed', 'payment.status': 'paid', 'payment.providerPaymentId': payment.providerPaymentId, 'payment.paidAt': now },
+      $set: { status: 'placed', 'payment.status': 'paid', 'payment.providerPaymentId': payment.providerPaymentId, 'payment.paidAt': now, news: newsDue(now) },
       $push: { events: { from: 'pending_payment', to: 'placed', actor, at: now } },
     },
     { new: true },
   ).lean()) as unknown as OrderRow | null;
 
   if (claimed) {
+    announceOrderSoon(orderId);
     await AuditLogModel.create({
       actorType: actor, actorId: actor === 'user' ? userId : 'scheduler', action: 'order.paid', subjectType: 'order', subjectId: orderId,
       after: { providerPaymentId: payment.providerPaymentId, amount: claimed.payment.amount },

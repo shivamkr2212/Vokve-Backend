@@ -51,6 +51,7 @@ export const PERMISSION_GROUPS = [
       { key: 'orders.update', label: 'move an order on or change its address' },
       { key: 'orders.cancel', label: 'cancel an order' },
       { key: 'orders.refund', label: 'refund an order' },
+      { key: 'orders.alerts', label: 'choose who is sent every new order, and from which mailbox' },
     ],
   },
   {
@@ -266,7 +267,7 @@ export const PERMISSION_PRESETS: Array<{ key: string; label: string; forRole: Ar
     forRole: ['manager'],
     permissions: ALL_PERMISSIONS.filter(
       p => !['config.edit', 'steps.edit', 'releases.edit', 'appicon.edit', 'maintenance.edit', 'catalogue.delete', 'nutrition.delete', 'challenges.delete',
-        'jobs.edit', 'jobs.dangerous'].includes(p),
+        'jobs.edit', 'jobs.dangerous', 'orders.alerts'].includes(p),
     ),
   },
 ];
@@ -366,6 +367,14 @@ export const ROUTE_PERMISSIONS: Record<string, RouteRule> = {
   'PUT /admin/orders/:orderId/address': 'orders.update',
   'POST /admin/orders/:orderId/cancel': 'orders.cancel',
   'POST /admin/orders/:orderId/refund': 'orders.refund',
+  'GET /admin/order-alerts': 'orders.alerts',
+  'GET /admin/order-alerts/telegram-chats': 'orders.alerts',
+  'POST /admin/order-alerts': 'orders.alerts',
+  'PUT /admin/order-alerts/sender': 'orders.alerts',
+  'DELETE /admin/order-alerts/sender': 'orders.alerts',
+  'PUT /admin/order-alerts/:id': 'orders.alerts',
+  'POST /admin/order-alerts/:id/test': 'orders.alerts',
+  'DELETE /admin/order-alerts/:id': 'orders.alerts',
 
   // ─── Shop ────────────────────────────────────────────────────────────────
   'GET /admin/shop/items': 'catalogue.view',

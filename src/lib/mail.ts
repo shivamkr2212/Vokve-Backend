@@ -22,6 +22,15 @@ export function isEmailConfigured(): boolean {
   return Boolean(env.SMTP_HOST && env.SMTP_USER && env.SMTP_PASS && env.MAIL_FROM);
 }
 
+/**
+ * Bounded on purpose. This runs inside a request — a serverless one in
+ * production — and nodemailer's defaults (2 minutes to connect, 10 on the
+ * socket) outlive the function itself: a silent SMTP host would take the
+ * whole request down with a platform timeout instead of the 503 the app
+ * knows how to show.
+ */
+const PATIENCE = { connectionTimeout: 8_000, greetingTimeout: 8_000, socketTimeout: 12_000 };
+
 function getTransporter(): Transporter {
   if (transporter) return transporter;
   transporter = nodemailer.createTransport({
@@ -29,14 +38,7 @@ function getTransporter(): Transporter {
     port: env.SMTP_PORT,
     secure: env.SMTP_PORT === 465,
     auth: { user: env.SMTP_USER, pass: env.SMTP_PASS },
-    // Bounded on purpose. This runs inside a request — a serverless one in
-    // production — and nodemailer's defaults (2 minutes to connect, 10 on the
-    // socket) outlive the function itself: a silent SMTP host would take the
-    // whole request down with a platform timeout instead of the 503 the app
-    // knows how to show.
-    connectionTimeout: 8_000,
-    greetingTimeout: 8_000,
-    socketTimeout: 12_000,
+    ...PATIENCE,
   });
   return transporter;
 }
@@ -46,13 +48,12 @@ function getTransporter(): Transporter {
  * cannot be reached, will not sign us in or says it is over its limit is
  * the mail server's (RULES D13).
  */
-const smtp = new Breaker('smtp', {
-  isFailure: error => {
-    const { code, responseCode } = (error ?? {}) as { code?: string; responseCode?: number };
-    if (code && ['ECONNECTION', 'ECONNREFUSED', 'ETIMEDOUT', 'ESOCKET', 'EDNS', 'EAUTH'].includes(code)) return true;
-    return responseCode === undefined || (responseCode >= 400 && responseCode < 500) || responseCode === 535;
-  },
-});
+const isServerFailing = (error: unknown): boolean => {
+  const { code, responseCode } = (error ?? {}) as { code?: string; responseCode?: number };
+  if (code && ['ECONNECTION', 'ECONNREFUSED', 'ETIMEDOUT', 'ESOCKET', 'EDNS', 'EAUTH'].includes(code)) return true;
+  return responseCode === undefined || (responseCode >= 400 && responseCode < 500) || responseCode === 535;
+};
+const smtp = new Breaker('smtp', { isFailure: isServerFailing });
 
 function deliver(message: SendMailOptions) {
   return smtp.run(() => getTransporter().sendMail(message));
@@ -70,6 +71,37 @@ async function countSent(): Promise<number | null> {
   } catch {
     return null;
   }
+}
+
+/** A mailbox to send from other than the server's own: the one the panel chose for orders (RULES R30). */
+export interface Mailbox {
+  host: string;
+  port: number;
+  user: string;
+  /** Null when what is stored can no longer be decrypted. */
+  pass: string | null;
+  from: { name: string; address: string };
+}
+
+/** Apart from the server's, so a revoked password here cannot hold back a sign-in code. */
+const orderSmtp = new Breaker('order_smtp', { isFailure: isServerFailing });
+
+type Connect = (mailbox: Mailbox) => Pick<Transporter, 'sendMail' | 'verify'>;
+const connectForReal: Connect = ({ host, port, user, pass }) =>
+  // Encrypted from the start on 465, and on 587 before the password is said or not at all.
+  nodemailer.createTransport({ host, port, secure: port === 465, requireTLS: port !== 465, auth: { user, pass: pass ?? '' }, ...PATIENCE });
+let connect = connectForReal;
+
+/** Tests swap the connection to a mailbox for a capturing stub. */
+export function setMailboxConnection(next: Connect | null): void {
+  connect = next ?? connectForReal;
+}
+
+/** Signs in to a mailbox and sends nothing. Throws what the server said. */
+export async function checkMailbox(mailbox: Mailbox): Promise<void> {
+  await connect(mailbox).verify();
+  // It works now, whatever the last one saved here did.
+  orderSmtp.reset();
 }
 
 export type OtpEmailPurpose =
@@ -141,5 +173,27 @@ export async function sendEnquiryReply(to: string, subject: string, text: string
   await deliver({ from: env.MAIL_FROM, to, replyTo, subject, text });
   const sentToday = await countSent();
   logger.info({ to: to.replace(/^(.).*(@.*)$/, '$1•••$2'), sentToday }, 'mail.enquiry_reply_sent');
+  return sentToday;
+}
+
+/**
+ * An order in full (RULES R30), to the member who placed it or to the team.
+ * From `mailbox` when the panel has chosen one, else the server's account.
+ * Answers how many emails that account has sent today, as `sendOtpEmail`
+ * does; null for a mailbox of its own, which the sign-in codes do not share.
+ */
+export async function sendOrderEmail(
+  message: { to: string; subject: string; text: string; html: string; replyTo?: string },
+  mailbox: Mailbox | null = null,
+): Promise<number | null> {
+  if (mailbox) {
+    // Before the breaker: nothing was asked of the mail server.
+    if (mailbox.pass === null) throw new Error('The saved password of the sending mailbox can no longer be read. Type it in again on the Order alerts page.');
+    await orderSmtp.run(() => connect(mailbox).sendMail({ from: mailbox.from, ...message }));
+  } else {
+    await deliver({ from: env.MAIL_FROM, ...message });
+  }
+  const sentToday = !mailbox || mailbox.user.toLowerCase() === env.SMTP_USER?.toLowerCase() ? await countSent() : null;
+  logger.info({ to: message.to.replace(/^(.).*(@.*)$/, '$1•••$2'), sentToday }, 'mail.order_sent');
   return sentToday;
 }

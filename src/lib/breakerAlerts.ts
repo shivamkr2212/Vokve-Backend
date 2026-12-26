@@ -6,9 +6,11 @@ import { logger } from './logger.js';
 const MEANS: Record<string, string> = {
   razorpay: 'Members cannot pay with money. Refunds are still being sent.',
   smtp: 'Sign-up, sign-in and reset codes by email are not going out.',
+  order_smtp: 'Order emails, the buyers’ receipts included, are waiting. Sign-in codes go from another account.',
   facebook: 'Nobody can sign in with Facebook.',
   apple: 'Apple sign-ins cannot be revoked when an account is deleted.',
   play_integrity: 'Play Integrity verdicts are recorded as errors.',
+  whatsapp: 'New-order messages to the team on WhatsApp are waiting. Telegram and email still go.',
   fcm: 'No push is going out. The in-app feed still works.',
   redis: 'Rate limits are counted per process, and every request checks its device in the database.',
 };

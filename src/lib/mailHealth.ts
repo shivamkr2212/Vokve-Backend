@@ -88,8 +88,12 @@ const FIXES: Record<MailFailureKind, string> = {
   refused: 'Read the provider’s answer above. A wrong MAIL_FROM (553) or a blocked recipient domain are the usual causes.',
 };
 
-/** On a failed OTP send. Never throws. */
-export async function alertMailFailure(error: unknown, purpose: string): Promise<void> {
+/**
+ * On a failed send. `what` begins the sentence: "A signup code", "An order
+ * email" — both go through the one account, so either finds the same fault.
+ * Never throws.
+ */
+export async function alertMailFailure(error: unknown, what: string): Promise<void> {
   const kind = classifyMailFailure(error);
   const e = (error ?? {}) as SmtpError;
   const answer = (e.response ?? e.message ?? String(error)).slice(0, 300);
@@ -98,11 +102,35 @@ export async function alertMailFailure(error: unknown, purpose: string): Promise
     severity: 'critical',
     title: TITLES[kind],
     lines: [
-      `A ${purpose} code could not be sent. Members trying to sign up, sign in by email or reset a password are being told to try again later.`,
+      `${what} could not be sent. Members trying to sign up, sign in by email or reset a password are being told to try again later.`,
       `Provider said: ${answer}${e.code ? ` (${e.code})` : ''}`,
       FIXES[kind],
       'Search the log for "mail.failed" for every attempt since.',
     ],
     skipEmail: true,
+  }).catch(() => false);
+}
+
+const MAILBOX_FIXES: Record<MailFailureKind, string> = {
+  quota: 'The mailbox is over its provider’s sending limit. It clears by itself, usually within a day; for good, use a mailbox with a higher limit.',
+  login: 'Its password was changed or revoked. Make a new app password and save it on the Order alerts page.',
+  unreachable: 'The provider is down, or the server name or port is wrong. It may pass by itself.',
+  refused: 'Read the provider’s answer above, then check the mailbox on the Order alerts page.',
+};
+
+/** The same for the mailbox the panel chose for orders (RULES R30), which no sign-in code goes through. Never throws. */
+export async function alertOrderMailboxFailure(error: unknown, address: string): Promise<void> {
+  const kind = classifyMailFailure(error);
+  const e = (error ?? {}) as SmtpError;
+  await raiseAlert({
+    key: `mail.order_sender_failed:${kind}`,
+    severity: 'critical',
+    title: 'Order emails are not going out',
+    lines: [
+      `${address} could not send an order email. Sign-in codes are not affected. The order email is tried again for about a day.`,
+      `Provider said: ${(e.response ?? e.message ?? String(error)).slice(0, 300)}${e.code ? ` (${e.code})` : ''}`,
+      MAILBOX_FIXES[kind],
+    ],
+    path: '/dashboard/order-alerts',
   }).catch(() => false);
 }
