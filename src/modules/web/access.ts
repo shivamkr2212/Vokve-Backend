@@ -28,6 +28,7 @@ const READS: string[] = [
   '/v1/me/notification-preferences',
   '/v1/me/addresses',
   '/v1/me/delivery-preferences',
+  `/v1/postal-codes/${ID}`,
   '/v1/wallet',
   '/v1/wallet/transactions',
   '/v1/wallet/earn-rules',

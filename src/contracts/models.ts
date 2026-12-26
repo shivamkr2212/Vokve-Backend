@@ -1418,6 +1418,18 @@ export const addressSchema = z.object({
 export type Address = z.infer<typeof addressSchema>;
 
 /**
+ * What `GET /postal-codes/:pin` answers: the city and state the address form
+ * fills in for a PIN (RULES R4). A suggestion the member can type over.
+ */
+export const postalPlaceSchema = z.object({
+  postalCode: z.string(),
+  city: z.string().min(1).max(60),
+  state: z.string().min(1).max(60),
+  country: z.string().length(2),
+});
+export type PostalPlace = z.infer<typeof postalPlaceSchema>;
+
+/**
  * An order's life (RULES R5): `pending_payment → placed → confirmed →
  * shipped → delivered`; `pending_payment | placed | confirmed → cancelled`;
  * `delivered → refunded` by an admin. An order that needs no money —

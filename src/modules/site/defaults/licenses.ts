@@ -49,5 +49,7 @@ export const DEFAULT_LICENSES: z.input<typeof licensesEditSchema> = {
     { name: 'Zustand', version: '5.0.15', license: 'MIT', url: 'https://github.com/pmndrs/zustand' },
     { name: 'Immer', version: '11.1.18', license: 'MIT', url: 'https://github.com/immerjs/immer' },
     { name: 'Axios', version: '1.20.0', license: 'MIT', url: 'https://github.com/axios/axios' },
+    // Not software: the PIN code list behind the address forms (D-159). Its licence asks for this credit.
+    { name: 'GeoNames postal codes (India)', version: '2026-12-27', license: 'CC BY 4.0', url: 'https://www.geonames.org' },
   ],
 };

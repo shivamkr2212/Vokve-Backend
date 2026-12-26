@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { orderFilterSchema, paymentMethodSchema, purchaseLineSchema, shopCategorySchema, shopSortSchema } from '../../contracts/index.js';
 import { getConfig } from '../../config/remote.js';
+import { Errors } from '../../lib/errors.js';
 import { requireAuth } from '../../middleware/auth.js';
 import { requireDevice } from '../../middleware/device.js';
 import { idempotent } from '../../middleware/idempotency.js';
@@ -18,9 +19,10 @@ import {
   changeOrderAddress, productDelivery, reviewPhotoBody, uploadReviewPhoto,
 } from './service.js';
 import { adsFor } from './ads.service.js';
+import { placeOfPin } from './pinCodes.service.js';
 
 export const commerceRouter = Router();
-commerceRouter.use(['/shop', '/cart', '/wishlist', '/checkout', '/orders', '/me/addresses', '/me/delivery-preferences'], requireAuth, requireDevice);
+commerceRouter.use(['/shop', '/cart', '/wishlist', '/checkout', '/orders', '/me/addresses', '/me/delivery-preferences', '/postal-codes'], requireAuth, requireDevice);
 
 // ─── Catalogue ─────────────────────────────────────────────────────────────
 
@@ -409,6 +411,17 @@ commerceRouter.post('/me/addresses/:id/default', async (req, res) => {
 commerceRouter.delete('/me/addresses/:id', async (req, res) => {
   await deleteAddress(req.ctx.userId!, req.params.id as string);
   res.json({ ok: true });
+});
+
+/**
+ * The city and state of a PIN code, for the address form to fill in (RULES
+ * R4). The same for everybody, so a phone may keep it for a day; limited
+ * because a PIN not asked before goes out to India Post.
+ */
+commerceRouter.get('/postal-codes/:pin', rateLimit({ name: 'pin-lookup-user', max: 60, windowSeconds: 3600, by: 'user' }), async (req, res) => {
+  const place = await placeOfPin(req.params.pin as string);
+  if (!place) throw Errors.notFound('That PIN code');
+  res.set('Cache-Control', 'private, max-age=86400').json(place);
 });
 
 // ─── Delivery preferences ──────────────────────────────────────────────────
