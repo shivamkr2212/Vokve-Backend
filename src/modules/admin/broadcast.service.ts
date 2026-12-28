@@ -4,6 +4,7 @@ import { Errors } from '../../lib/errors.js';
 import { logger } from '../../lib/logger.js';
 import { DeviceModel } from '../devices/models.js';
 import { behaviourSchema, hasBehaviour, membersByBehaviour } from '../notifications/audience.js';
+import { LINKS, linkSchema } from '../notifications/automations.catalog.js';
 import { UserModel } from '../identity/models.js';
 import { notify } from '../notifications/service.js';
 import { AuditLogModel } from '../platform/models.js';
@@ -115,6 +116,8 @@ export async function previewBroadcast(segment: Segment) {
     overflow: ids.length > MAX_RECIPIENTS,
     ceiling: MAX_RECIPIENTS,
     sample: ids.slice(0, 5),
+    /** The screens a tap can be sent to, for the form's picker. */
+    links: [...LINKS],
   };
 }
 
@@ -134,6 +137,8 @@ export const broadcastBody = z
     preference: notificationPreferenceSchema.optional(),
     title: z.string().trim().min(1).max(120),
     message: z.string().trim().min(1).max(500),
+    /** Where a tap goes (RULES M10). Left out, the topic's own screen. */
+    link: linkSchema.nullable().optional(),
     /** Quiet hours hold a push rather than dropping it; nothing bypasses them here. */
     suppressPush: z.boolean().default(false),
     /** What the preview said. A segment that has moved a lot since is refused. */
@@ -176,6 +181,7 @@ export async function sendBroadcast(actor: string, body: BroadcastBody) {
           preference: body.preference,
           title: body.title,
           message: body.message,
+          link: body.link ?? null,
           suppressPush: body.suppressPush,
           dedupeKey: stamp,
         }).catch(error => {
@@ -208,6 +214,7 @@ export async function sendBroadcast(actor: string, body: BroadcastBody) {
       preference: body.preference ?? null,
       title: body.title,
       message: body.message,
+      link: body.link ?? null,
       recipients: recipients.length,
       ...tally,
       reason: body.reason,

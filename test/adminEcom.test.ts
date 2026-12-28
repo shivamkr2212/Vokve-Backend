@@ -783,6 +783,22 @@ describe('admin: one product in full, and deleting one', () => {
     expect(page.body.trail[0]).toMatchObject({ action: 'shop.item_updated' });
   });
 
+  it('keeps the newest twenty changes to an item, latest first, each with its time', async () => {
+    await seed();
+    const started = Date.now();
+    for (let change = 1; change <= 21; change += 1) {
+      const saved = await request(app).put('/v1/admin/shop/items/tee').set(ADMIN).send({ price: 80_000 + change * 100, note: `change ${change}` });
+      expect(saved.status).toBe(200);
+      await new Promise(resolve => setTimeout(resolve, 2));
+    }
+    const { trail } = (await request(app).get('/v1/admin/shop/items/tee/insight').set(ADMIN)).body;
+    expect(trail).toHaveLength(20);
+    expect(JSON.stringify(trail[0].after)).toContain('82100');
+    const times = trail.map((row: { at: string }) => Date.parse(row.at));
+    expect(times.every((at: number) => at >= started && at <= Date.now())).toBe(true);
+    expect(times).toEqual([...times].sort((a, b) => b - a));
+  });
+
   it('refuses to delete an item an order holds, and points at retiring instead', async () => {
     const session = await member();
     await orderFor(session.userId, 'ord_keep', 'tee');

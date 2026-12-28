@@ -699,7 +699,7 @@ export async function itemInsight(id: string) {
       { $project: { baskets: { $size: '$baskets' }, units: 1 } },
     ]),
     WishlistModel.countDocuments({ itemId: id }),
-    AuditLogModel.find({ subjectType: 'shop_item', subjectId: id }).sort({ createdAt: -1 }).limit(20).lean(),
+    AuditLogModel.find({ subjectType: 'shop_item', subjectId: id }).sort({ at: -1 }).limit(20).lean(),
     ShopItemViewModel.aggregate<{ _id: null; members: number; views: number }>([
       { $match: { itemId: id } },
       { $group: { _id: null, members: { $sum: 1 }, views: { $sum: '$views' } } },
@@ -791,7 +791,7 @@ export async function itemInsight(id: string) {
       actorId: row.actorId ?? null,
       before: row.before ?? null,
       after: row.after ?? null,
-      at: iso((row as { createdAt?: Date }).createdAt),
+      at: iso((row as { at?: Date }).at),
     })),
   };
 }

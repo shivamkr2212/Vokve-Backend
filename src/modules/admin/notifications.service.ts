@@ -317,7 +317,7 @@ export type BroadcastQuery = z.infer<typeof broadcastQuery>;
 export async function broadcastHistory(query: BroadcastQuery) {
   const filter = { action: 'notifications.broadcast' };
   const [sends, total] = await Promise.all([
-    AuditLogModel.find(filter).sort({ createdAt: -1 }).skip(query.offset).limit(query.limit).lean(),
+    AuditLogModel.find(filter).sort({ at: -1 }).skip(query.offset).limit(query.limit).lean(),
     AuditLogModel.countDocuments(filter),
   ]);
 
@@ -343,11 +343,13 @@ export async function broadcastHistory(query: BroadcastQuery) {
       const rows = now?.rows ?? 0;
       return {
         id: String(send.subjectId),
-        at: iso((send as { createdAt?: Date }).createdAt),
+        at: iso((send as { at?: Date }).at),
         actorId: send.actorId ?? null,
         topic: String(after.topic ?? ''),
         title: String(after.title ?? ''),
         message: String(after.message ?? ''),
+        /** Where a tap goes; null is the topic's own screen, as every send before the field was. */
+        link: (after.link as string | null | undefined) ?? null,
         segment: (after.segment ?? {}) as Record<string, unknown>,
         reason: (after.reason as string | undefined) ?? null,
         /** What the send itself reported, at the time. */

@@ -1,7 +1,9 @@
 import request from 'supertest';
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { setPushTransport, type PushMessage } from '../src/lib/push.js';
 import { SupportFaqModel, SupportGuideSectionModel, SupportTicketModel } from '../src/modules/account/models.js';
-import { UserModel } from '../src/modules/identity/models.js';
+import { DeviceModel } from '../src/modules/devices/models.js';
+import { NotificationPreferencesModel, UserModel } from '../src/modules/identity/models.js';
 import { NotificationModel } from '../src/modules/notifications/models.js';
 import { AppConfigModel } from '../src/modules/platform/models.js';
 import { invalidateConfig } from '../src/config/remote.js';
@@ -193,6 +195,96 @@ describe('admin: the notification system', () => {
       .set(ADMIN)
       .send({ reason: 'already gone' });
     expect(missing.status).toBe(404);
+  });
+
+  describe('where a tap on a broadcast goes', () => {
+    const words = { topic: 'system', title: 'A new version', message: 'Update the app.', expected: 1, confirm: true, reason: 'release' };
+    const send = (extra: object) =>
+      request(app).post('/v1/admin/notifications/broadcast').set(ADMIN).send({ ...words, ...extra });
+    let pushes: PushMessage[];
+
+    beforeEach(() => {
+      pushes = [];
+      setPushTransport({
+        async send(tokens, message) {
+          pushes.push(message);
+          return { sent: tokens.length, invalid: [] };
+        },
+      });
+    });
+    afterEach(() => setPushTransport(null));
+
+    /** A member with a phone a push can reach, at no quiet hour. */
+    async function reachable() {
+      const session = await member();
+      await DeviceModel.updateMany({ userId: session.userId }, { $set: { 'push.token': 'tok_1', 'push.invalidAt': null } });
+      await NotificationPreferencesModel.updateOne(
+        { _id: session.userId },
+        { $set: { 'quietHours.enabled': false } },
+        { upsert: true },
+      );
+      return session;
+    }
+
+    it('carries the chosen screen on the push, the feed row and the history', async () => {
+      const session = await reachable();
+      const preview = await request(app).get('/v1/admin/notifications/preview').set(ADMIN);
+      expect(preview.body.links).toContain('update');
+
+      const sent = await send({ link: 'update' });
+      expect(sent.status).toBe(202);
+      expect(sent.body).toMatchObject({ created: 1, pushed: 1 });
+      expect(pushes.map(push => push.data)).toEqual([expect.objectContaining({ topic: 'system', link: 'update' })]);
+
+      const feed = await request(app).get('/v1/notifications').set(authed(session));
+      expect(feed.body.data[0].link).toBe('update');
+      const history = await request(app).get('/v1/admin/notifications/broadcasts').set(ADMIN);
+      expect(history.body.data[0].link).toBe('update');
+    });
+
+    it('leaves the tap to the topic when none is chosen', async () => {
+      const session = await reachable();
+      expect((await send({})).status).toBe(202);
+      expect(pushes).toHaveLength(1);
+      expect(pushes[0].data).not.toHaveProperty('link');
+
+      const feed = await request(app).get('/v1/notifications').set(authed(session));
+      expect(feed.body.data[0].link).toBeNull();
+      const history = await request(app).get('/v1/admin/notifications/broadcasts').set(ADMIN);
+      expect(history.body.data[0].link).toBeNull();
+    });
+
+    it('refuses a screen the app does not have, and sends nothing', async () => {
+      await reachable();
+      for (const link of ['settings', 'https://example.com', '']) {
+        expect((await send({ link })).status).toBe(422);
+      }
+      expect(pushes).toHaveLength(0);
+      expect(await NotificationModel.countDocuments({})).toBe(0);
+    });
+  });
+
+  it('lists broadcasts newest first, each with the moment it went out', async () => {
+    await member();
+    const send = (title: string) =>
+      request(app).post('/v1/admin/notifications/broadcast').set(ADMIN).send({
+        topic: 'system', title, message: 'Words.', expected: 1, confirm: true, reason: 'test',
+      });
+    const started = Date.now();
+    expect((await send('First')).status).toBe(202);
+    await new Promise(resolve => setTimeout(resolve, 10));
+    expect((await send('Second')).status).toBe(202);
+
+    const history = await request(app).get('/v1/admin/notifications/broadcasts').set(ADMIN);
+    expect(history.body.data.map((row: { title: string }) => row.title)).toEqual(['Second', 'First']);
+    const [second, first] = history.body.data.map((row: { at: string }) => Date.parse(row.at));
+    expect(first).toBeGreaterThanOrEqual(started);
+    expect(second).toBeGreaterThan(first);
+    expect(second).toBeLessThanOrEqual(Date.now());
+
+    // A page of one is the latest send, not the oldest.
+    const latest = await request(app).get('/v1/admin/notifications/broadcasts').query({ limit: 1 }).set(ADMIN);
+    expect(latest.body.data[0].title).toBe('Second');
   });
 
   it('reads a broadcast back with the open rate the send could not know', async () => {
